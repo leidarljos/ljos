@@ -131,8 +131,21 @@ pub fn release_stale(assignee: &str, days: Option<i64>, yes: bool) -> Result<Str
         return Ok(format!("no claims untouched for {threshold}+ days\n"));
     }
     if !yes {
-        let mut out = render_release_preview(&rows);
-        let n = rows.len();
+        let mut refused = String::new();
+        let mut open = Vec::new();
+        for row in &rows {
+            if let Some(line) = preview_refusal(&row.id, assignee) {
+                refused.push_str(&line);
+            } else {
+                open.push(*row);
+            }
+        }
+        if open.is_empty() {
+            return Ok(refused);
+        }
+        let mut out = refused;
+        out.push_str(&render_release_preview(&open));
+        let n = open.len();
         let noun = if n == 1 { "claim" } else { "claims" };
         out.push_str(&format!(
             "{n} {noun} would go back to TODO. {} releases them.\n",
@@ -156,7 +169,11 @@ pub fn release_stale(assignee: &str, days: Option<i64>, yes: bool) -> Result<Str
                 if crate::release_persists_tracker(&said) {
                     out.push_str(&crate::persist_tracker(&row.id, "released"));
                 }
-                released += 1;
+                // A stays line left the heading as it stood. That refusal
+                // is not one of the released claims.
+                if !said.contains(" stays claimed by ") {
+                    released += 1;
+                }
             }
             Err(err) => {
                 out.push_str(&format!("release: {} stayed claimed ({err:#})\n", row.id));
@@ -169,6 +186,10 @@ pub fn release_stale(assignee: &str, days: Option<i64>, yes: bool) -> Result<Str
         out.push_str(&format!(
             "released {n} {noun}. Each ticket is TODO again.\n"
         ));
+    } else if released == 0 {
+        // Nothing was handed back. The stays lines above name the claims
+        // that remain, so this count does not call them TODO.
+        out.push_str(&format!("released 0 of {n} {noun}.\n"));
     } else {
         out.push_str(&format!(
             "released {released} of {n} {noun}. Each handed-back ticket is TODO again.\n"
@@ -581,7 +602,18 @@ pub fn release_quiet(
     release.sort_by(|a, b| b.quiet.cmp(&a.quiet).then(a.label.cmp(&b.label)));
     kept.sort_by(|a, b| b.quiet.cmp(&a.quiet).then(a.label.cmp(&b.label)));
     if dry_run {
-        return Ok(render_quiet(&release, &kept, verbose));
+        let mut refused = String::new();
+        let mut open = Vec::new();
+        for item in release {
+            if let Some(line) = preview_refusal(&item.ticket, &item.holder) {
+                refused.push_str(&line);
+            } else {
+                open.push(item);
+            }
+        }
+        let mut out = refused;
+        out.push_str(&render_quiet(&open, &kept, verbose));
+        return Ok(out);
     }
     let mut failed = String::new();
     let mut done = Vec::new();
@@ -859,25 +891,154 @@ fn hold_on_ticket(ticket: &str) -> Option<(String, crate::Hold)> {
     dead
 }
 
+/// The stays line from the one drawer preview, with a trailing newline.
+///
+/// `None` means the hand-back would proceed, or there is no ticket to ask.
+/// A tracker that cannot be opened is a stays line too, so a dry run does
+/// not promise a release it could not check.
+fn preview_refusal(issue: &str, holder: &str) -> Option<String> {
+    if issue.is_empty() || holder.is_empty() {
+        return None;
+    }
+    match crate::unstamp_refuses(issue, holder, true) {
+        Ok(Some(mut line)) => {
+            if !line.ends_with('\n') {
+                line.push('\n');
+            }
+            Some(line)
+        }
+        Ok(None) => None,
+        Err(err) => Some(format!(
+            "tracker: {issue} stays claimed by {holder} ({err:#})\n"
+        )),
+    }
+}
+
+/// Drop the quiet-release hold. The playbook goes when the write returned a line.
+fn drop_quiet_released(item: &QuietHeld, playbook: bool) {
+    if !item.actor.is_empty() {
+        crate::drop_hold(&item.actor);
+    }
+    if playbook && !item.ticket.is_empty() {
+        crate::drop_playbook(&item.ticket);
+    }
+}
+
+/// Clear the pending receipt after a quiet release that left the graph released.
+fn drop_quiet_pending(item: &QuietHeld) {
+    if !item.ticket.is_empty() {
+        crate::clear_claim_pending(&item.ticket);
+    }
+}
+
 fn hand_back(item: &QuietHeld) -> Result<()> {
-    if !item.graph_id.is_empty() {
+    // Read the drawer before the claim graph is released. A refusal leaves
+    // that graph claim with this seat, and the playbook and the release
+    // commit stay put. The files are written after the release succeeds.
+    // A graph error leaves both files as they stood. A later write error
+    // puts the graph claim back when the claim command stores the actor,
+    // so the two copies and the graph still agree.
+    // An empty graph id means this call released no graph claim.
+    // After a release, an empty actor or a failed claim leaves the graph
+    // released.
+    // The hold, the playbook, and the pending receipt stay when that claim
+    // is put back.
+    // Any other stays line drops the hold and the playbook.
+    // A write that released no graph claim still drops that hold, as the
+    // base did before the write, and it leaves the pending receipt.
+    // When this call released the graph and the claim was not put back,
+    // the pending receipt goes with the hold.
+    // A write that returns an error leaves the playbook.
+    if !item.ticket.is_empty() {
+        if let Some(line) = crate::unstamp_refuses(&item.ticket, &item.holder, true)? {
+            bail!("{line}");
+        }
+    }
+    let released = if !item.graph_id.is_empty() {
         crate::run_captured(
             "claimdag",
             &["release", &item.graph_id, "--actor", &item.actor],
         )?;
-        if !item.actor.is_empty() {
-            crate::drop_hold(&item.actor);
-        }
-    } else if !item.actor.is_empty() {
-        crate::drop_hold(&item.actor);
-    }
+        true
+    } else {
+        false
+    };
     if !item.ticket.is_empty() {
-        crate::unstamp_tracker(&item.ticket, &item.holder, true)?;
-        crate::drop_playbook(&item.ticket);
+        match crate::unstamp_tracker(&item.ticket, &item.holder, true) {
+            Ok(Some(line)) if line.contains("stays claimed") => {
+                let restored = if released && crate::drawer_write_failed(&line) {
+                    match crate::restore_graph_claim(&item.graph_id, &item.actor) {
+                        Ok(stored) => stored,
+                        Err(err) => {
+                            drop_quiet_released(item, true);
+                            drop_quiet_pending(item);
+                            bail!("{line} (the claim graph was not put back: {err:#})");
+                        }
+                    }
+                } else {
+                    false
+                };
+                // The records stay when the restore put the graph claim back.
+                // The write returned a line, so every other stays line drops
+                // the hold and the playbook, including a call that released
+                // no graph claim.
+                // The pending receipt goes when this call left the graph
+                // released.
+                if !restored {
+                    drop_quiet_released(item, true);
+                    if released {
+                        drop_quiet_pending(item);
+                    }
+                }
+                bail!("{line}");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if released {
+                    match crate::restore_graph_claim(&item.graph_id, &item.actor) {
+                        Ok(true) => return Err(err),
+                        Ok(false) => {
+                            // The write returned an error and the graph stayed
+                            // released. The hold and the pending receipt go
+                            // with that release. The playbook stays, as it
+                            // did when the write failed before the drawer
+                            // hand-back.
+                            drop_quiet_released(item, false);
+                            drop_quiet_pending(item);
+                            return Err(err);
+                        }
+                        Err(restore_err) => {
+                            drop_quiet_released(item, false);
+                            drop_quiet_pending(item);
+                            bail!(
+                                "tracker: {} stays claimed by {} ({err:#}) \
+                                 (the claim graph was not put back: {restore_err:#})",
+                                item.ticket,
+                                item.holder
+                            );
+                        }
+                    }
+                }
+                // No graph release. The base dropped the hold before the
+                // write and left the playbook when the drawer call returned
+                // an error.
+                drop_quiet_released(item, false);
+                return Err(err);
+            }
+        }
+        // The write succeeded, so the graph claim stayed released.
+        // The hold and the playbook go with it.
+        // The pending receipt goes when this call released the graph.
+        drop_quiet_released(item, true);
+        if released {
+            drop_quiet_pending(item);
+        }
         let git = crate::persist_tracker(&item.ticket, "released");
         if !git.trim().is_empty() && !crate::routine_git_line(git.trim()) {
             bail!("{}", git.trim());
         }
+    } else if !item.actor.is_empty() {
+        crate::drop_hold(&item.actor);
     }
     Ok(())
 }

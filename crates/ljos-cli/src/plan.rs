@@ -598,7 +598,41 @@ fn titled(lead: &str, title: &str, width: Width) -> String {
 
 fn load_recs() -> Result<Vec<vissue_core::views::IssueRec>> {
     let layout = vissue_core::Layout::resolve(None, None)?;
-    Ok(vissue_core::catalog::load_recs(&layout)?)
+    // Finish asks for this load before it hands a ticket back.
+    // `catalog::load_recs` lists through `list_projects`, and that list
+    // opens every nested `issues.org`. A fifo or a device on that list
+    // would wait, and both copies would stay claimed. `listed_projects`
+    // stats those files and leaves them closed. A project file that
+    // would wait is left closed before `parse_file`. A ledger whose
+    // issue file would wait stays closed before `parse_file`, which
+    // would open it. A file that can be read still has to parse, and
+    // that error still leaves the checklist unticked.
+    let mut recs = Vec::new();
+    for project in crate::issue_spot::listed_projects(&layout) {
+        let path = layout.project_issues_path(&project);
+        if crate::waits_to_read(&path) {
+            continue;
+        }
+        if vissue_core::ledger::is_ledger(&path) && crate::unreadable_ledger_dir(&path).is_some() {
+            continue;
+        }
+        let doc = vissue_core::IssueDoc::parse_file(&project, &path)?;
+        let tag_settings = doc.tag_settings.clone();
+        let files: Vec<std::path::PathBuf> = doc
+            .headings
+            .iter()
+            .map(|heading| doc.heading_path(&heading.id).to_path_buf())
+            .collect();
+        recs.extend(doc.headings.into_iter().zip(files).map(|(heading, file)| {
+            vissue_core::views::IssueRec {
+                project: project.clone(),
+                heading,
+                path: file,
+                tag_settings: tag_settings.clone(),
+            }
+        }));
+    }
+    Ok(recs)
 }
 
 fn heading_of<'a>(

@@ -1061,3 +1061,1658 @@ fn release_cli_finished_gone_hold_leaves_tracker_unchanged() {
     assert!(!board_text.contains("Released by"), "{board_text}");
     assert_eq!(git(&["rev-parse", "HEAD"]), seed);
 }
+
+/// A claim that lives only in the PROPERTIES drawer is handed back on the
+/// board and on the per-issue file. A ledger log that records the claim
+/// keeps the finish path it has now: the board is handed back, and the
+/// per-issue file is left as it stands. Another seat's copy stays.
+#[test]
+fn finish_hands_a_drawer_only_claim_back_on_the_board_and_the_issue_file() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] drawer only\n:PROPERTIES:\n:ID:         proj-draw\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+* STARTED [#C] other seat\n:PROPERTIES:\n:ID:         proj-othr\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: inky@main\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\n\
+* STARTED [#C] ledger log\n:PROPERTIES:\n:ID:         proj-ledg\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n";
+    const DRAWER_FILE: &str = "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 12\n\
+* STARTED [#C] drawer only\n:PROPERTIES:\n:ID:         proj-draw\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n";
+    const OTHER_FILE: &str = "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 10\n\
+* STARTED [#C] other seat\n:PROPERTIES:\n:ID:         proj-othr\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: inky@main\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\n#+VISSUE_LEDGER_LOG:\n";
+    const LOG_FILE: &str = "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 14\n\
+* STARTED [#C] ledger log\n:PROPERTIES:\n:ID:         proj-ledg\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n%% prop 24\nCLAIMED_BY\nsaddle@oldtag\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    script(
+        dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=2 state=claimed' ;;\n  release) echo gen=3 ;;\n  complete) echo done ;;\nesac\nexit 0\n",
+    );
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let file = tracker.join("Software/proj/issues.org");
+    let issues = file.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&file, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-draw.org"), DRAWER_FILE).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-othr.org"), OTHER_FILE).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-ledg.org"), LOG_FILE).unwrap();
+    let git = |args: &[&str]| {
+        let o = isolated_git::command()
+            .arg("-C")
+            .arg(&tracker)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "seat@example.invalid"]);
+    git(&["config", "user.name", "seat"]);
+    git(&["config", "core.hooksPath", "/dev/null"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    let run = |id: &str| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+            .args(["finish", id, "--assignee", "saddle@oldtag"])
+            .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+            .env("PATH", &path)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".state"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("VISSUE_ROOT", &tracker)
+            .env("VISSUE_NO_ROUTE", "1")
+            .env("LJOS_SEAT", "saddle")
+            .env("LJOS_TRACKER_GIT", "commit")
+            .env("PACKSET_URL", "off")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "finish {id}: {text}");
+        text
+    };
+    let drawn = run("proj-draw");
+    assert!(
+        drawn.contains("sitting ended"),
+        "a handed-back drawer claim says the sitting ended: {drawn}"
+    );
+    let board = std::fs::read_to_string(&file).unwrap();
+    let draw_heading = heading(&board, "proj-draw");
+    assert!(
+        draw_heading.contains("* TODO"),
+        "board drawer heading:\n{draw_heading}"
+    );
+    assert!(
+        !draw_heading.contains(":CLAIMED_BY:"),
+        "board drawer claim stayed:\n{draw_heading}"
+    );
+    let draw_file = std::fs::read_to_string(issues.join("proj-draw.org")).unwrap();
+    assert!(
+        draw_file.contains("* TODO"),
+        "issue file stayed STARTED:\n{draw_file}"
+    );
+    assert!(
+        !draw_file.contains(":CLAIMED_BY:"),
+        "issue file kept the drawer claim:\n{draw_file}"
+    );
+    assert!(
+        draw_file.contains("#+VISSUE_LEDGER_LOG:"),
+        "issue file lost its ledger mark:\n{draw_file}"
+    );
+    let committed = git(&["show", "HEAD:Software/proj/issues/proj-draw.org"]);
+    assert!(
+        committed.contains("* TODO") && !committed.contains(":CLAIMED_BY:"),
+        "finish commit left the issue file claimed:\n{committed}"
+    );
+    let committed_board = git(&["show", "HEAD:Software/proj/issues.org"]);
+    let committed_draw = heading(&committed_board, "proj-draw");
+    assert!(
+        committed_draw.contains("* TODO") && !committed_draw.contains(":CLAIMED_BY:"),
+        "finish commit left the board claimed:\n{committed_draw}"
+    );
+    let other = run("proj-othr");
+    assert!(
+        other.contains("stays claimed"),
+        "another seat was handed back: {other}"
+    );
+    assert!(
+        !other.contains("sitting ended"),
+        "a claim that stayed still said the sitting ended: {other}"
+    );
+    let board = std::fs::read_to_string(&file).unwrap();
+    let other_heading = heading(&board, "proj-othr");
+    assert!(
+        other_heading.contains("* STARTED") && other_heading.contains(":CLAIMED_BY: inky@main"),
+        "other seat board:\n{other_heading}"
+    );
+    let other_file = std::fs::read_to_string(issues.join("proj-othr.org")).unwrap();
+    assert!(
+        other_file.contains("* STARTED") && other_file.contains(":CLAIMED_BY: inky@main"),
+        "other seat issue file:\n{other_file}"
+    );
+    assert!(
+        !other_heading.contains("Finished by") && !other_file.contains("Finished by"),
+        "a claim that stayed was stamped finished"
+    );
+    let logged = run("proj-ledg");
+    assert!(
+        logged.contains("sitting ended"),
+        "a ledger-log claim still finishes the board: {logged}"
+    );
+    let board = std::fs::read_to_string(&file).unwrap();
+    let ledg_heading = heading(&board, "proj-ledg");
+    assert!(
+        ledg_heading.contains("* TODO") && !ledg_heading.contains(":CLAIMED_BY:"),
+        "ledger-log board:\n{ledg_heading}"
+    );
+    let ledg_file = std::fs::read_to_string(issues.join("proj-ledg.org")).unwrap();
+    let ledg_copy = heading(&ledg_file, "proj-ledg");
+    assert!(
+        ledg_copy.contains("* TODO") && !ledg_copy.contains(":CLAIMED_BY:"),
+        "a log that still named this seat kept the drawer:\n{ledg_copy}"
+    );
+    assert!(
+        ledg_file.contains("%% prop") && ledg_file.contains("%% prop-del"),
+        "the log claim was not handed back:\n{ledg_file}"
+    );
+}
+
+/// The ledger log has already released the claim, and the drawer snapshot
+/// still names this seat. Finish clears that snapshot on the per-issue file
+/// and on the board. The log's `prop-del` stays.
+#[test]
+fn finish_clears_a_drawer_snapshot_the_ledger_log_already_released() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] stale drawer\n:PROPERTIES:\n:ID:         proj-stale\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n";
+    let prop = format!(
+        "%% prop {}\nCLAIMED_BY\nsaddle@oldtag\n",
+        "CLAIMED_BY\nsaddle@oldtag".len()
+    );
+    let drop_by = format!("%% prop-del {}\nCLAIMED_BY\n", "CLAIMED_BY".len());
+    let drop_at = format!("%% prop-del {}\nCLAIMED_AT\n", "CLAIMED_AT".len());
+    let state = format!("%% state {}\nTODO\n", "TODO".len());
+    let file_body = format!(
+        "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 12\n\
+* STARTED [#C] stale drawer\n:PROPERTIES:\n:ID:         proj-stale\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n{prop}{drop_by}{drop_at}{state}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    script(
+        dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=2 state=claimed' ;;\n  \
+         release) echo gen=3 ;;\n  complete) echo done ;;\nesac\nexit 0\n",
+    );
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/proj/issues.org");
+    let issues = board.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-stale.org"), &file_body).unwrap();
+    let git = |args: &[&str]| {
+        let o = isolated_git::command()
+            .arg("-C")
+            .arg(&tracker)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "seat@example.invalid"]);
+    git(&["config", "user.name", "seat"]);
+    git(&["config", "core.hooksPath", "/dev/null"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", "proj-stale", "--assignee", "saddle@oldtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "commit")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("sitting ended"),
+        "a released log still left the sitting open: {said}"
+    );
+    let board_text = std::fs::read_to_string(&board).unwrap();
+    let board_heading = heading(&board_text, "proj-stale");
+    assert!(
+        board_heading.contains("* TODO") && !board_heading.contains(":CLAIMED_BY:"),
+        "board kept the stale claim:\n{board_heading}"
+    );
+    let stored = std::fs::read_to_string(issues.join("proj-stale.org")).unwrap();
+    let file_heading = heading(&stored, "proj-stale");
+    assert!(
+        file_heading.contains("* TODO") && !file_heading.contains(":CLAIMED_BY:"),
+        "stale drawer snapshot stayed:\n{file_heading}"
+    );
+    assert!(
+        stored.contains("%% prop-del") && stored.contains("#+VISSUE_LEDGER_LOG:"),
+        "the release record was rewritten:\n{stored}"
+    );
+    let committed = git(&["show", "HEAD:Software/proj/issues/proj-stale.org"]);
+    let committed_heading = heading(&committed, "proj-stale");
+    assert!(
+        committed_heading.contains("* TODO") && !committed_heading.contains(":CLAIMED_BY:"),
+        "finish commit left the stale drawer:\n{committed_heading}"
+    );
+    assert!(
+        committed.contains("%% prop-del"),
+        "finish commit rewrote the ledger log:\n{committed}"
+    );
+    let committed_board = git(&["show", "HEAD:Software/proj/issues.org"]);
+    let committed_board_heading = heading(&committed_board, "proj-stale");
+    assert!(
+        committed_board_heading.contains("* TODO")
+            && !committed_board_heading.contains(":CLAIMED_BY:"),
+        "finish commit left the board claimed:\n{committed_board_heading}"
+    );
+}
+
+/// The board heading is already unclaimed. The per-issue drawer still names
+/// this seat. Finish visits that file and clears it.
+#[test]
+fn finish_visits_the_issue_file_when_the_board_is_already_unclaimed() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* TODO [#C] already open\n:PROPERTIES:\n:ID:         proj-open\n:CREATED:    [2026-10-11 Sun]\n\
+:END:\n";
+    const COPY: &str = "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 10\n\
+* STARTED [#C] already open\n:PROPERTIES:\n:ID:         proj-open\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    script(
+        dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=2 state=claimed' ;;\n  \
+         release) echo gen=3 ;;\n  *) exit 0 ;;\nesac\n",
+    );
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/proj/issues.org");
+    let issues = board.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-open.org"), COPY).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", "proj-open", "--assignee", "saddle@oldtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("sitting ended"),
+        "an unclaimed board left the issue file: {said}"
+    );
+    let copy = std::fs::read_to_string(issues.join("proj-open.org")).unwrap();
+    let copy_heading = heading(&copy, "proj-open");
+    assert!(
+        copy_heading.contains("* TODO") && !copy_heading.contains(":CLAIMED_BY:"),
+        "unclaimed board left the issue drawer:\n{copy_heading}"
+    );
+}
+
+/// The per-issue drawer names another seat. Finish refuses, writes neither
+/// copy, and does not say the sitting ended.
+#[test]
+fn finish_refuses_when_the_issue_file_names_another_seat() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] split seats\n:PROPERTIES:\n:ID:         proj-splt\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n";
+    const COPY: &str = "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 10\n\
+* STARTED [#C] split seats\n:PROPERTIES:\n:ID:         proj-splt\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: inky@main\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\n#+VISSUE_LEDGER_LOG:\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    script(
+        dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=2 state=claimed' ;;\n  \
+         release) echo gen=3 ;;\n  *) exit 0 ;;\nesac\n",
+    );
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/proj/issues.org");
+    let issues = board.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-splt.org"), COPY).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", "proj-splt", "--assignee", "saddle@oldtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("stays claimed by inky@main"),
+        "another seat's issue file was not named: {said}"
+    );
+    assert!(
+        !said.contains("sitting ended"),
+        "another seat's issue file still ended the sitting: {said}"
+    );
+    let board_text = std::fs::read_to_string(&board).unwrap();
+    let board_heading = heading(&board_text, "proj-splt");
+    assert!(
+        board_heading.contains("* STARTED") && board_heading.contains(":CLAIMED_BY: saddle@oldtag"),
+        "the board was handed back beside another seat's file:\n{board_heading}"
+    );
+    let copy = std::fs::read_to_string(issues.join("proj-splt.org")).unwrap();
+    assert!(
+        copy.contains("* STARTED") && copy.contains(":CLAIMED_BY: inky@main"),
+        "another seat's issue file was rewritten:\n{copy}"
+    );
+}
+
+/// A ledger project's log still names this seat. Finish leaves that file
+/// to the ledger write: the drawer snapshot stays, and the original `prop`
+/// record stays.
+#[test]
+fn finish_keeps_a_ledger_projects_log_on_its_own_path() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] ledger project\n:PROPERTIES:\n:ID:         proj-real\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n";
+    const COPY: &str = "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 14\n\
+* STARTED [#C] ledger project\n:PROPERTIES:\n:ID:         proj-real\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n%% prop 24\nCLAIMED_BY\nsaddle@oldtag\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    script(
+        dir.path(),
+        "claimdag",
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=2 state=claimed' ;;\n  \
+         release) echo gen=3 ;;\n  *) exit 0 ;;\nesac\n",
+    );
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/proj/issues.org");
+    let issues = board.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-real.org"), COPY).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join(".ledger"), "1\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", "proj-real", "--assignee", "saddle@oldtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("sitting ended"),
+        "a ledger project did not finish: {said}"
+    );
+    let copy = std::fs::read_to_string(issues.join("proj-real.org")).unwrap();
+    let (snapshot, log) = copy.split_once("#+VISSUE_LEDGER_LOG:").unwrap();
+    assert!(
+        snapshot.contains(":CLAIMED_BY: saddle@oldtag"),
+        "a ledger project rewrote its drawer snapshot:\n{snapshot}"
+    );
+    assert!(
+        log.contains("%% prop"),
+        "a ledger project dropped its log:\n{log}"
+    );
+}
+
+/// A ledger project's log has already released the claim, and the drawer
+/// snapshot still names this seat. Finish leaves that file on the ledger
+/// path: the snapshot is not spliced, and the `prop-del` stays.
+#[test]
+fn finish_leaves_a_released_ledger_snapshot_on_the_ledger_path() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] released ledger\n:PROPERTIES:\n:ID:         proj-gone\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n";
+    let prop = format!(
+        "%% prop {}\nCLAIMED_BY\nsaddle@oldtag\n",
+        "CLAIMED_BY\nsaddle@oldtag".len()
+    );
+    let drop_by = format!("%% prop-del {}\nCLAIMED_BY\n", "CLAIMED_BY".len());
+    let drop_at = format!("%% prop-del {}\nCLAIMED_AT\n", "CLAIMED_AT".len());
+    let state = format!("%% state {}\nTODO\n", "TODO".len());
+    let copy = format!(
+        "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 14\n\
+* STARTED [#C] released ledger\n:PROPERTIES:\n:ID:         proj-gone\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n{prop}{drop_by}{drop_at}{state}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    // The folded card is already TODO, so finish reaches the hand-back
+    // only when the claim graph still holds the ticket.
+    let actor = ljos_cli::work_id("saddle@oldtag");
+    script(
+        dir.path(),
+        "claimdag",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=2 state=claimed assignee={actor}' ;;\n  \
+             release) echo gen=3 ;;\n  *) exit 0 ;;\nesac\n"
+        ),
+    );
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/proj/issues.org");
+    let issues = board.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-gone.org"), &copy).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join(".ledger"), "1\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", "proj-gone", "--assignee", "saddle@oldtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("sitting ended"),
+        "a released ledger snapshot did not finish: {said}"
+    );
+    let stored = std::fs::read_to_string(issues.join("proj-gone.org")).unwrap();
+    assert_eq!(
+        stored, copy,
+        "a ledger project spliced a snapshot its log had already released"
+    );
+}
+
+fn ledger_rec(op: &str, payload: &str) -> String {
+    format!("%% {op} {}\n{payload}\n", payload.len())
+}
+
+fn ledger_copy(title: &str, id: &str, who: &str, log: &str) -> String {
+    format!(
+        "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 14\n\
+* STARTED [#C] {title}\n:PROPERTIES:\n:ID:         {id}\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: {who}\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n{log}"
+    )
+}
+
+struct LedgerFinish {
+    success: bool,
+    said: String,
+    stored: String,
+}
+
+fn finish_ledger_project(issue: &str, board: &str, copy: &str, claimdag: &str) -> LedgerFinish {
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "claimdag", claimdag);
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board_path = tracker.join("Software/proj/issues.org");
+    let issues = board_path.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board_path, board).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join(format!("{issue}.org")), copy).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join(".ledger"), "1\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", issue, "--assignee", "saddle@oldtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    LedgerFinish {
+        success: out.status.success(),
+        said: format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        stored: std::fs::read_to_string(issues.join(format!("{issue}.org"))).unwrap(),
+    }
+}
+
+const LEDGER_BOARD: &str =
+    "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] ledger project\n:PROPERTIES:\n\
+:ID:         proj-real\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n";
+
+const GRAPH_RELEASES: &str = "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=2 state=claimed' ;;\n  \
+release) echo gen=3 ;;\n  *) exit 0 ;;\nesac\n";
+
+/// The snapshot still names another seat. The log names this seat. Finish
+/// hands that log back and leaves the snapshot where migrate wrote it.
+#[test]
+fn finish_hands_a_ledger_log_back_when_the_snapshot_names_another_seat() {
+    let log = ledger_rec("prop-del", "CLAIMED_BY")
+        + &ledger_rec("prop-del", "CLAIMED_AT")
+        + &ledger_rec("prop", "CLAIMED_BY\nsaddle@oldtag")
+        + &ledger_rec("prop", "CLAIMED_AT\n[2026-10-12 Mon 05:00]")
+        + &ledger_rec("state", "STARTED");
+    let copy = ledger_copy("taken over", "proj-real", "inky@main", &log);
+    let got = finish_ledger_project("proj-real", LEDGER_BOARD, &copy, GRAPH_RELEASES);
+    assert!(
+        got.success,
+        "a ledger log this seat holds did not finish: {}",
+        got.said
+    );
+    assert!(
+        got.said.contains("sitting ended"),
+        "the stale snapshot kept the sitting: {}",
+        got.said
+    );
+    assert!(
+        !got.said.contains("stays claimed"),
+        "the snapshot was named as the holder: {}",
+        got.said
+    );
+    let (snapshot, after) = got.stored.split_once("#+VISSUE_LEDGER_LOG:").unwrap();
+    assert!(
+        snapshot.contains(":CLAIMED_BY: inky@main"),
+        "a ledger project spliced its snapshot:\n{snapshot}"
+    );
+    assert_eq!(
+        after.matches("%% prop-del 10\nCLAIMED_BY\n").count(),
+        2,
+        "the log claim was not handed back:\n{after}"
+    );
+    assert!(
+        after.contains("%% state 4\nTODO\n"),
+        "the ledger write did not record TODO:\n{after}"
+    );
+}
+
+/// The log has already released another seat, and the claim graph still
+/// holds this seat. Finish ends the sitting and does not splice the snapshot.
+#[test]
+fn finish_ends_a_held_sitting_when_a_released_ledger_snapshot_names_another_seat() {
+    let actor = ljos_cli::work_id("saddle@oldtag");
+    let claimdag = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=2 state=claimed assignee={actor}' ;;\n  \
+         release) echo gen=3 ;;\n  *) exit 0 ;;\nesac\n"
+    );
+    let log = ledger_rec("prop-del", "CLAIMED_BY")
+        + &ledger_rec("prop-del", "CLAIMED_AT")
+        + &ledger_rec("state", "TODO");
+    let copy = ledger_copy("released ledger", "proj-free", "inky@main", &log);
+    let board = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* TODO [#C] released ledger\n:PROPERTIES:\n:ID:         proj-free\n:CREATED:    [2026-10-11 Sun]\n\
+:END:\n";
+    let got = finish_ledger_project("proj-free", board, &copy, &claimdag);
+    assert!(got.success, "{}", got.said);
+    assert!(
+        got.said.contains("sitting ended"),
+        "a released snapshot blocked the graph hold: {}",
+        got.said
+    );
+    assert!(
+        !got.said.contains("stays claimed"),
+        "a released seat was still the holder: {}",
+        got.said
+    );
+    assert_eq!(
+        got.stored, copy,
+        "a ledger project spliced a snapshot its log had already released"
+    );
+}
+
+/// The folded log names another seat. The snapshot names this seat. Finish
+/// refuses that live claim and leaves the file alone.
+#[test]
+fn finish_refuses_a_ledger_log_held_by_another_seat() {
+    let actor = ljos_cli::work_id("saddle@oldtag");
+    let claimdag = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  get) echo 'gen=2 state=claimed assignee={actor}' ;;\n  \
+         release) echo gen=3 ;;\n  *) exit 0 ;;\nesac\n"
+    );
+    let log = ledger_rec("prop", "CLAIMED_BY\ninky@main");
+    let copy = ledger_copy("other log", "proj-real", "saddle@oldtag", &log);
+    let got = finish_ledger_project("proj-real", LEDGER_BOARD, &copy, &claimdag);
+    assert!(got.success, "{}", got.said);
+    assert!(
+        got.said.contains("stays claimed by inky@main"),
+        "another seat's ledger claim was not named: {}",
+        got.said
+    );
+    assert!(
+        !got.said.contains("sitting ended"),
+        "another seat's ledger claim ended the sitting: {}",
+        got.said
+    );
+    assert_eq!(got.stored, copy, "another seat's ledger file was rewritten");
+}
+
+const NO_GRAPH: &str = "#!/bin/sh\ncase \"$1\" in\n  get) echo 'not found' >&2; exit 1 ;;\n  \
+upsert) exit 0 ;;\n  release) echo 'release: status todo' >&2; exit 1 ;;\n  *) exit 0 ;;\nesac\n";
+
+/// The board is already TODO and the claim graph has no node. The per-issue
+/// drawer still names this seat. Finish still clears that file.
+#[test]
+fn finish_visits_the_issue_file_when_no_graph_holds_the_ticket() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* TODO [#C] already open\n:PROPERTIES:\n:ID:         proj-none\n:CREATED:    [2026-10-11 Sun]\n\
+:END:\n";
+    const COPY: &str = "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 10\n\
+* STARTED [#C] already open\n:PROPERTIES:\n:ID:         proj-none\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "claimdag", NO_GRAPH);
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/proj/issues.org");
+    let issues = board.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-none.org"), COPY).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", "proj-none", "--assignee", "saddle@oldtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("sitting ended"),
+        "a missing graph left the issue file: {said}"
+    );
+    let copy = std::fs::read_to_string(issues.join("proj-none.org")).unwrap();
+    let copy_heading = heading(&copy, "proj-none");
+    assert!(
+        copy_heading.contains("* TODO") && !copy_heading.contains(":CLAIMED_BY:"),
+        "a missing graph left the issue drawer:\n{copy_heading}"
+    );
+}
+
+/// The claim graph has no node, and the per-issue drawer names another seat.
+/// Finish names that seat, writes nothing, and does not say the sitting ended.
+#[test]
+fn finish_names_another_seat_on_the_issue_file_when_no_graph_holds_it() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] split seats\n:PROPERTIES:\n:ID:         proj-miss\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n";
+    const COPY: &str = "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 10\n\
+* STARTED [#C] split seats\n:PROPERTIES:\n:ID:         proj-miss\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: inky@main\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\n#+VISSUE_LEDGER_LOG:\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "claimdag", NO_GRAPH);
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/proj/issues.org");
+    let issues = board.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-miss.org"), COPY).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", "proj-miss", "--assignee", "saddle@oldtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("stays claimed by inky@main"),
+        "a missing graph did not name the issue file's seat: {said}"
+    );
+    assert!(
+        !said.contains("sitting ended"),
+        "a missing graph still ended the sitting: {said}"
+    );
+    let board_text = std::fs::read_to_string(&board).unwrap();
+    assert!(
+        board_text.contains(":CLAIMED_BY: saddle@oldtag"),
+        "the board was handed back:\n{board_text}"
+    );
+    let copy = std::fs::read_to_string(issues.join("proj-miss.org")).unwrap();
+    assert!(
+        copy.contains(":CLAIMED_BY: inky@main"),
+        "another seat's issue file was rewritten:\n{copy}"
+    );
+}
+
+/// The board is already TODO and names nobody. The per-issue drawer is an
+/// older tag of another seat. Finish names that tag, writes nothing, and
+/// does not say the sitting ended. The current tag of this seat is not the
+/// tag on the drawer.
+#[test]
+fn finish_names_another_seats_older_tag_when_the_board_is_unclaimed() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* TODO [#C] other older tag\n:PROPERTIES:\n:ID:         proj-uold\n:CREATED:    [2026-10-11 Sun]\n\
+:END:\n";
+    const COPY: &str = "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 12\n\
+* STARTED [#C] other older tag\n:PROPERTIES:\n:ID:         proj-uold\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: inky@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "claimdag", NO_GRAPH);
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/proj/issues.org");
+    let issues = board.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-uold.org"), COPY).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let git = |args: &[&str]| {
+        let o = isolated_git::command()
+            .arg("-C")
+            .arg(&tracker)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "seat@example.invalid"]);
+    git(&["config", "user.name", "seat"]);
+    git(&["config", "core.hooksPath", "/dev/null"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+    let seed = git_stdout(&tracker, &["rev-parse", "HEAD"]);
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    let run = |args: &[&str]| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "starts a program outside git hook code"
+        )]
+        let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+            .args(args)
+            .env_clear()
+            .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+            .env("PATH", &path)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".state"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("VISSUE_ROOT", &tracker)
+            .env("VISSUE_NO_ROUTE", "1")
+            .env("LJOS_SEAT", "saddle")
+            .env("LJOS_TRACKER_GIT", "commit")
+            .env("PACKSET_URL", "off")
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), said)
+    };
+    let (ok, said) = run(&["finish", "proj-uold", "--assignee", "saddle@newtag"]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains("stays claimed by inky@oldtag"),
+        "an unclaimed board did not name the other seat's older tag: {said}"
+    );
+    assert!(
+        !said.contains("sitting ended"),
+        "another seat's older tag still ended the sitting: {said}"
+    );
+    let board_text = std::fs::read_to_string(&board).unwrap();
+    assert!(
+        board_text.contains("* TODO") && !board_text.contains(":CLAIMED_BY:"),
+        "the unclaimed board was rewritten:\n{board_text}"
+    );
+    assert!(
+        !board_text.contains("Finished by") && !board_text.contains("Released by"),
+        "a refusal stamped the board:\n{board_text}"
+    );
+    let copy = std::fs::read_to_string(issues.join("proj-uold.org")).unwrap();
+    assert!(
+        copy.contains("* STARTED") && copy.contains(":CLAIMED_BY: inky@oldtag"),
+        "another seat's older tag was cleared:\n{copy}"
+    );
+    let (released, release_said) = run(&["release", "proj-uold", "--assignee", "saddle@newtag"]);
+    assert!(released, "{release_said}");
+    assert!(
+        release_said.contains("stays claimed by inky@oldtag"),
+        "release did not name the other seat's older tag: {release_said}"
+    );
+    assert!(
+        !release_said.contains("committed"),
+        "release recorded a refusal: {release_said}"
+    );
+    let head = git_stdout(&tracker, &["rev-parse", "HEAD"]);
+    assert_eq!(head, seed, "a refusal commit landed: {release_said}");
+    let board_text = std::fs::read_to_string(&board).unwrap();
+    assert!(
+        !board_text.contains("Released by"),
+        "release stamped a board that names nobody:\n{board_text}"
+    );
+}
+
+fn git_stdout(tracker: &Path, args: &[&str]) -> String {
+    let o = isolated_git::command()
+        .arg("-C")
+        .arg(tracker)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// The board still names this seat's older tag and the per-issue drawer
+/// names another seat's older tag. `ljos release` names that seat and does
+/// not stamp `Released by` or commit the refusal.
+#[test]
+fn release_does_not_stamp_another_seats_older_tag() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] split older tags\n:PROPERTIES:\n:ID:         proj-rold\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n";
+    const COPY: &str = "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 12\n\
+* STARTED [#C] split older tags\n:PROPERTIES:\n:ID:         proj-rold\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: inky@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n";
+
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "claimdag", NO_GRAPH);
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/proj/issues.org");
+    let issues = board.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-rold.org"), COPY).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let git = |args: &[&str]| {
+        let o = isolated_git::command()
+            .arg("-C")
+            .arg(&tracker)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "seat@example.invalid"]);
+    git(&["config", "user.name", "seat"]);
+    git(&["config", "core.hooksPath", "/dev/null"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+    let seed = git(&["rev-parse", "HEAD"]);
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["release", "proj-rold", "--assignee", "saddle@newtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "commit")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("stays claimed by inky@oldtag"),
+        "release did not name the other seat's older tag: {said}"
+    );
+    assert!(
+        !said.contains("committed"),
+        "a refusal was committed: {said}"
+    );
+    let board_text = std::fs::read_to_string(&board).unwrap();
+    assert!(
+        board_text.contains("* STARTED") && board_text.contains(":CLAIMED_BY: saddle@oldtag"),
+        "this seat's older tag was cleared:\n{board_text}"
+    );
+    assert!(
+        !board_text.contains("Released by"),
+        "a refusal stamped Released by:\n{board_text}"
+    );
+    let copy = std::fs::read_to_string(issues.join("proj-rold.org")).unwrap();
+    assert!(
+        copy.contains("* STARTED") && copy.contains(":CLAIMED_BY: inky@oldtag"),
+        "another seat's older tag was cleared:\n{copy}"
+    );
+    assert_eq!(
+        git(&["rev-parse", "HEAD"]),
+        seed,
+        "a refusal commit landed: {said}"
+    );
+}
+
+fn finish_released_ledger_snapshot(issue: &str, who: &str) -> (bool, String, String, String) {
+    let released = format!(
+        "%% prop {}\nCLAIMED_BY\nsaddle@oldtag\n%% prop-del {}\nCLAIMED_BY\n\
+%% prop-del {}\nCLAIMED_AT\n%% state {}\nTODO\n",
+        "CLAIMED_BY\nsaddle@oldtag".len(),
+        "CLAIMED_BY".len(),
+        "CLAIMED_AT".len(),
+        "TODO".len()
+    );
+    let board = format!(
+        "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* TODO [#C] released ledger\n:PROPERTIES:\n:ID:         {issue}\n\
+:CREATED:    [2026-10-11 Sun]\n:END:\n"
+    );
+    let copy = format!(
+        "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 14\n\
+* STARTED [#C] released ledger\n:PROPERTIES:\n:ID:         {issue}\n\
+:CREATED:    [2026-10-11 Sun]\n:CLAIMED_BY: {who}\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n{released}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "claimdag", NO_GRAPH);
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board_path = tracker.join("Software/proj/issues.org");
+    let issues = board_path.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board_path, board).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join(format!("{issue}.org")), &copy).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join(".ledger"), "1\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", issue, "--assignee", "saddle@oldtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stored = std::fs::read_to_string(issues.join(format!("{issue}.org"))).unwrap();
+    (out.status.success(), said, stored, copy)
+}
+
+/// The log has already released the claim, with no graph hold on the
+/// ticket. A snapshot that still names a seat is not a sitting, so finish
+/// keeps the unclaimed line and leaves the ledger file alone.
+#[test]
+fn finish_keeps_the_unclaimed_line_for_a_released_ledger_snapshot() {
+    for (id, who) in [("proj-gone", "saddle@oldtag"), ("proj-free", "inky@main")] {
+        let (success, said, stored, copy) = finish_released_ledger_snapshot(id, who);
+        assert!(!success, "{id} finished a released ledger: {said}");
+        assert!(
+            said.contains("is not claimed and stays TODO"),
+            "{id} left the unclaimed line: {said}"
+        );
+        assert!(
+            !said.contains("was not handed back") && !said.contains("claimdag failed"),
+            "{id} took the release path: {said}"
+        );
+        assert!(
+            !said.contains("sitting ended") && !said.contains("stays claimed"),
+            "{id} treated the snapshot as a live claim: {said}"
+        );
+        assert_eq!(stored, copy, "{id} rewrote a released ledger");
+    }
+}
+
+/// The board names this seat. The per-issue snapshot still names another
+/// seat, and the log has already deleted that claim. Finish clears the
+/// snapshot and hands the board back. A later prop that puts the other
+/// seat back is still a refusal.
+#[test]
+fn finish_clears_a_released_snapshot_that_names_another_seat() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] stale other\n:PROPERTIES:\n:ID:         proj-rels\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: saddle@oldtag\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n";
+    let released = format!(
+        "{}{}{}",
+        ledger_rec("prop", "CLAIMED_BY\ninky@main"),
+        ledger_rec("prop-del", "CLAIMED_BY"),
+        ledger_rec("prop-del", "CLAIMED_AT"),
+    );
+    let copy = format!(
+        "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 12\n\
+* STARTED [#C] stale other\n:PROPERTIES:\n:ID:         proj-rels\n:CREATED:    [2026-10-11 Sun]\n\
+:CLAIMED_BY: inky@main\n:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n{released}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "claimdag", NO_GRAPH);
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/proj/issues.org");
+    let issues = board.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-rels.org"), &copy).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", "proj-rels", "--assignee", "saddle@oldtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("sitting ended"),
+        "a released snapshot kept the sitting: {said}"
+    );
+    assert!(
+        !said.contains("stays claimed"),
+        "a released seat was still the holder: {said}"
+    );
+    let board_text = std::fs::read_to_string(&board).unwrap();
+    let board_heading = heading(&board_text, "proj-rels");
+    assert!(
+        board_heading.contains("* TODO") && !board_heading.contains(":CLAIMED_BY:"),
+        "the board stayed claimed:\n{board_heading}"
+    );
+    let stored = std::fs::read_to_string(issues.join("proj-rels.org")).unwrap();
+    let stored_heading = heading(&stored, "proj-rels");
+    assert!(
+        stored_heading.contains("* TODO") && !stored_heading.contains(":CLAIMED_BY:"),
+        "the released snapshot stayed claimed:\n{stored_heading}"
+    );
+    assert!(
+        stored.contains("#+VISSUE_LEDGER_LOG:"),
+        "the issue file lost its ledger mark:\n{stored}"
+    );
+}
+
+/// The log released another seat and then claimed them again. The snapshot
+/// still names that seat. Finish leaves both copies alone.
+#[test]
+fn finish_keeps_a_snapshot_when_the_log_claims_another_seat_again() {
+    const BOARD: &str = "#+TITLE: proj issues\n#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n\
+* STARTED [#C] claimed again\n:PROPERTIES:\n:ID:         proj-reclaim\n\
+:CREATED:    [2026-10-11 Sun]\n:CLAIMED_BY: saddle@oldtag\n\
+:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n";
+    let log = format!(
+        "{}{}{}",
+        ledger_rec("prop-del", "CLAIMED_BY"),
+        ledger_rec("prop-del", "CLAIMED_AT"),
+        ledger_rec("prop", "CLAIMED_BY\ninky@main"),
+    );
+    let copy = format!(
+        "#+TITLE: proj issues\n#+VISSUE: 1\n#+CATEGORY: proj\n\
+#+TODO: TODO STARTED BLOCKED | DONE CANCELLED\n\n#+VISSUE_LEDGER:\n#+VISSUE_LINES: 1 12\n\
+* STARTED [#C] claimed again\n:PROPERTIES:\n:ID:         proj-reclaim\n\
+:CREATED:    [2026-10-11 Sun]\n:CLAIMED_BY: inky@main\n\
+:CLAIMED_AT: [2026-10-11 Sun 05:00]\n:END:\n\
+:LOGBOOK:\n- State \"STARTED\" from \"TODO\" [2026-10-11 Sun 05:00]\n:END:\n\n\
+#+VISSUE_LEDGER_LOG:\n{log}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "claimdag", NO_GRAPH);
+    script(dir.path(), "vissue", "#!/bin/sh\nexit 0\n");
+    let tracker = dir.path().join("tracker");
+    let board = tracker.join("Software/proj/issues.org");
+    let issues = board.parent().unwrap().join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(&board, BOARD).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(issues.join("proj-reclaim.org"), &copy).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a file that is not a git hook"
+    )]
+    std::fs::write(tracker.join("vissue.toml"), "prefix = \"Software\"\n").unwrap();
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.path().display());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts a program outside git hook code"
+    )]
+    let out = Command::new(env!("CARGO_BIN_EXE_ljos"))
+        .args(["finish", "proj-reclaim", "--assignee", "saddle@oldtag"])
+        .env_clear()
+        .env(ljos_test_boot::GIT_CEILING, ljos_test_boot::git_ceiling())
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".state"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("VISSUE_ROOT", &tracker)
+        .env("VISSUE_NO_ROUTE", "1")
+        .env("LJOS_SEAT", "saddle")
+        .env("LJOS_TRACKER_GIT", "off")
+        .env("PACKSET_URL", "off")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("stays claimed by inky@main"),
+        "a live log claim was cleared: {said}"
+    );
+    assert!(
+        !said.contains("sitting ended"),
+        "another seat's log claim ended the sitting: {said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&board).unwrap(),
+        BOARD,
+        "the board was rewritten"
+    );
+    assert_eq!(
+        std::fs::read_to_string(issues.join("proj-reclaim.org")).unwrap(),
+        copy,
+        "a live log claim was rewritten"
+    );
+}

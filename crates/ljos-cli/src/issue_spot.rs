@@ -44,10 +44,152 @@ fn project_dir(layout: &Layout, project: &str) -> Option<String> {
         return Some(project.to_string());
     }
     let lower = project.to_lowercase();
-    vissue_core::store::list_projects(layout)
-        .ok()?
+    listed_projects(layout)
         .into_iter()
         .find(|name| name.to_lowercase() == lower)
+}
+
+/// Projects under `layout`, without opening a fifo, a socket, or a device.
+///
+/// [`vissue_core::store::list_projects`] opens every nested `issues.org`
+/// to read the `#+VISSUE:` stamp. That open waits on a fifo. When no
+/// nested project file would wait, this is that list. When one would, the
+/// walk stats it and leaves it closed, and still returns its project name.
+pub(crate) fn listed_projects(layout: &Layout) -> Vec<String> {
+    if nested_board_waits(layout) {
+        projects_without_waiting(layout)
+    } else {
+        vissue_core::store::list_projects(layout).unwrap_or_default()
+    }
+}
+
+fn inode_of(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// Whether a nested `issues.org` would wait if a project list opened it.
+fn nested_board_waits(layout: &Layout) -> bool {
+    let Ok(entries) = std::fs::read_dir(layout.projects_dir()) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name_owned = entry.file_name();
+        let Some(name) = name_owned.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let has_board = std::fs::metadata(path.join("issues.org")).is_ok();
+        let Ok(inner) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for sub in inner.flatten() {
+            let sub_owned = sub.file_name();
+            let Some(sub_name) = sub_owned.to_str() else {
+                continue;
+            };
+            if sub_name.starts_with('.') || (has_board && sub_name == "issues") {
+                continue;
+            }
+            let sub_path = sub.path();
+            if sub_path.is_dir() && crate::waits_to_read(&sub_path.join("issues.org")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// [`listed_projects`] when a nested project file would wait.
+fn projects_without_waiting(layout: &Layout) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(layout.projects_dir()) else {
+        return Vec::new();
+    };
+    let mut projects = Vec::new();
+    let mut held = std::collections::HashSet::new();
+    let mut parents = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let board = path.join("issues.org");
+        let has_board = if let Some(key) = inode_of(&board) {
+            projects.push(name.clone());
+            let _ = held.insert(key);
+            true
+        } else {
+            false
+        };
+        parents.push((name, path, has_board));
+    }
+    let mut nested = Vec::new();
+    for (name, path, has_board) in parents {
+        let Ok(inner) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for sub in inner.flatten() {
+            let sub_owned = sub.file_name();
+            let Some(sub_name) = sub_owned.to_str() else {
+                continue;
+            };
+            if sub_name.starts_with('.') || (has_board && sub_name == "issues") {
+                continue;
+            }
+            let sub_path = sub.path();
+            if !sub_path.is_dir() {
+                continue;
+            }
+            let file = sub_path.join("issues.org");
+            let key = if crate::waits_to_read(&file) {
+                inode_of(&file)
+            } else {
+                stamped_tracker_key(&file)
+            };
+            if let Some(key) = key {
+                if held.insert(key) {
+                    nested.push(format!("{name}/{sub_name}"));
+                }
+            }
+        }
+    }
+    nested.sort();
+    projects.extend(nested);
+    projects.sort();
+    projects
+}
+
+/// The inode of a nested `issues.org` that carries `#+VISSUE:` in its header.
+///
+/// A fifo, a socket, or a device is not opened here. The caller includes
+/// those through [`inode_of`].
+fn stamped_tracker_key(path: &Path) -> Option<(u64, u64)> {
+    use std::io::BufRead as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let stamped = std::io::BufReader::new(file)
+        .lines()
+        .take(40)
+        .map_while(Result::ok)
+        .any(|line| line.trim_start().starts_with("#+VISSUE:"));
+    stamped.then_some((meta.dev(), meta.ino()))
 }
 
 /// One file's length and modification time.
@@ -111,6 +253,9 @@ fn project_recs(layout: &Layout, dir: &str) -> Option<Arc<Vec<IssueRec>>> {
 }
 
 fn parse_recs(path: &Path, dir: &str) -> Option<Vec<IssueRec>> {
+    if crate::waits_to_read(path) {
+        return None;
+    }
     let doc = vissue_core::IssueDoc::parse_file(dir, path).ok()?;
     let files: Vec<PathBuf> = doc
         .headings

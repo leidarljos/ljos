@@ -24206,6 +24206,23 @@ pub(crate) fn read_plain_file(path: &Path) -> std::io::Result<String> {
     std::fs::read_to_string(path)
 }
 
+/// Whether opening `path` would wait for another process.
+///
+/// A fifo, a socket, or a device stays off the project-file walk.
+/// `stat` returns at once. Opening one waits, so a walk skips it and the
+/// hand-back refusal reads it with [`read_plain_file`].
+fn waits_to_read(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.is_file() {
+        return false;
+    }
+    let kind = meta.file_type();
+    kind.is_fifo() || kind.is_socket() || kind.is_block_device() || kind.is_char_device()
+}
+
 pub fn load_seat_env() {
     with_env_mutation(|| {
         let Ok(home) = home() else {
@@ -48322,6 +48339,91 @@ fn holder_of(get_output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Field 2 of the first `claimdag get` line is a live hold.
+///
+/// `claimed` and `running` are live. A finished node is `done`, `failed`,
+/// or `cancelled`. The summary is ignored, so the word `claimed` there
+/// stays off this check.
+fn graph_get_is_live(stdout: &str) -> bool {
+    matches!(
+        stdout
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1)),
+        Some("claimed" | "running")
+    )
+}
+
+/// Field 2 of the first `claimdag get` line is a finished node.
+///
+/// `done`, `failed`, and `cancelled` are finished. A live hold is
+/// `claimed` or `running`, and that word in the summary stays off this
+/// check.
+fn graph_get_is_finished(stdout: &str) -> bool {
+    matches!(
+        stdout
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1)),
+        Some("done" | "failed" | "cancelled")
+    )
+}
+
+/// Another seat on the tracker claim, when the node is already finished.
+///
+/// The check is one `claimdag get` under the finish graph wait. The id
+/// is [`work_id`], so [`node_for`] stays off this path. A released
+/// snapshot names nobody, and the hand-back still clears that file.
+/// This seat's own finished node stays on the finish path. A stalled
+/// graph stops at the finish graph wait. When `gen` is set and the node
+/// is finished, a different generation is the stale-generation line. A
+/// live node leaves that line to the check after the lesson. A get that
+/// fails falls through, including a missing node. Finish names the other
+/// seat once release has seen that the node is finished.
+fn finished_other_seat_line(
+    issue: &str,
+    assignee: &str,
+    gen: Option<u64>,
+) -> Result<Option<String>> {
+    let Some(who) = tracker_claimed_by(issue) else {
+        return Ok(None);
+    };
+    if same_claimed_seat(&who, assignee, issue) {
+        return Ok(None);
+    }
+    let id = work_id(issue);
+    let bound = arm_wall_budget_for(finish_graph_wait(), FINISH_WALL);
+    let got = run_captured("claimdag", &["get", &id]).ok();
+    drop(bound);
+    let Some(got) = got else {
+        return Ok(None);
+    };
+    if !graph_get_is_finished(&got.stdout) {
+        return Ok(None);
+    }
+    if let Some(expected) = gen {
+        if let Some(live) = gen_of(&got.stdout) {
+            if live != expected {
+                bail!(
+                    "finish: generation {expected} is stale for {issue}; \
+                     the live generation is {live}"
+                );
+            }
+        } else {
+            bail!(
+                "finish: no generation on the claim graph's line for {issue}: {}",
+                got.stdout
+            );
+        }
+    }
+    Ok(Some(not_assignee_message(
+        issue,
+        assignee,
+        None,
+        Some(&who),
+    )))
+}
+
 /// Stamp the tracker to match the claim graph. The claim graph holds
 /// occupancy; the tracker answers who holds what, and a sitting that takes
 /// one without the other leaves `vissue claims` blind to a held issue.
@@ -48937,7 +49039,10 @@ fn release_refused_before_mint(node: &str, assignee: &str) -> Result<()> {
         return Ok(());
     }
     let actor = work_id(&occupancy_scope(assignee, node));
+    // The board can already be TODO while the per-issue drawer still names
+    // a seat. That copy is a sitting, so release goes on and hands it back.
     if unclaimed_todo(node)
+        && !per_issue_drawer_still_claimed(node)
         && !graph_holds(node)
         && !has_hold_for_actor_on_ticket(&actor, node)
         && gone_same_seat_holds(node, assignee).is_empty()
@@ -49062,6 +49167,13 @@ fn graph_named_gone_note(node: &str, assignee: &str, id: &str, actor: &str) -> S
 /// When the tracker names nobody, a node the graph has already handed
 /// back drops the older record and hands that heading back, so
 /// `ljos release ISSUE` under the bare seat finishes that claim.
+/// A failed write leaves that record, and so does a line that could not
+/// drop the claim. This call released no graph claim.
+/// Another seat's refusal drops the record.
+/// When the graph names one of those holds, the release frees that node.
+/// The hold stays only when the failed drawer write puts the claim back.
+/// A tracker that names another seat still drops the hold the graph
+/// named, and it keeps every other gone hold of this seat.
 fn reconcile_older_suffix(node: &str, assignee: &str) -> Result<Option<String>> {
     let gone = gone_same_seat_holds(node, assignee);
     if gone.is_empty() {
@@ -49092,30 +49204,30 @@ fn reconcile_older_suffix(node: &str, assignee: &str) -> Result<Option<String>> 
             return Ok(None);
         };
         let said = run_captured("claimdag", &["release", &id, "--actor", &holder])?;
-        drop_hold(&actor);
-        if actor != holder {
-            drop_hold(&holder);
-        }
         // The actor above is the one the graph names.
         // A further gone `SEAT@TAG` of this seat is released in the same
         // call when the tracker names nobody or this seat.
         // Its lines follow the matched hold, and the claim-graph line stays
         // after them.
-        let extra = release_gone_suffix_note(node, assignee);
-        drop_playbook(node);
-        return Ok(Some(with_unstamp_for(
-            format!(
-                "{}{}{}",
-                same_seat_note(node, "released", &hold),
-                extra,
-                said.stdout
-            ),
+        // The matched hold stays only when that write put the graph claim
+        // back. A stays line that names another seat still drops it.
+        let preface = same_seat_note(node, "released", &hold);
+        let out = unstamp_after_release(
+            said.stdout,
             node,
             &id,
+            &holder,
             &hold.assignee,
             assignee,
             true,
             false,
+        );
+        let mut first = vec![actor];
+        if first.last() != Some(&holder) {
+            first.push(holder);
+        }
+        return Ok(Some(commit_drawer_release(
+            out, node, assignee, &first, &preface,
         )));
     }
     let missing = got.as_ref().err().is_some_and(|err| {
@@ -49137,14 +49249,88 @@ fn reconcile_older_suffix(node: &str, assignee: &str) -> Result<Option<String>> 
     if let Some((_, live)) = live_other_hold_on_ticket(node, &current, assignee) {
         bail!("{}", held_by_another_message(node, assignee, &live, true));
     }
-    let note = drop_gone_suffix_holds(node, assignee);
-    if note.is_empty() {
+    // The graph node is already gone, so this call released nothing.
+    // A failed write leaves the hold, the playbook, and the pending
+    // receipt. Another seat's refusal drops those records, as the
+    // hand-back did before it wrote the drawer.
+    let gone = gone_same_seat_holds(node, assignee);
+    if gone.is_empty() {
         return Ok(None);
     }
+    let out = with_unstamp_for(String::new(), node, &id, assignee, assignee, true, false);
+    if drawer_write_missed(&out) {
+        return Ok(Some(out));
+    }
+    let mut note = String::new();
+    for (actor, hold) in &gone {
+        drop_hold(actor);
+        note.push_str(&release_hold_note(node, hold, assignee));
+    }
     drop_playbook(node);
-    Ok(Some(with_unstamp_for(
-        note, node, &id, assignee, assignee, true, false,
-    )))
+    clear_claim_pending(node);
+    if out.is_empty() {
+        return Ok(Some(note));
+    }
+    if !note.ends_with('\n') {
+        note.push('\n');
+    }
+    note.push_str(&out);
+    Ok(Some(note))
+}
+
+/// The drawer still names a holder, or the hand-back could not be written.
+fn drawer_claim_stayed(text: &str) -> bool {
+    text.contains(" stays claimed by ") || text.contains("could not drop ")
+}
+
+/// A failed drawer write on a path that released no graph claim.
+///
+/// The line names the claim the file still shows and the error in
+/// parentheses, or it says the claim could not be dropped. The local
+/// records stay. Another seat's refusal is a separate line, and that
+/// refusal drops the records.
+fn drawer_write_missed(text: &str) -> bool {
+    drawer_write_failed(text) || text.contains("could not drop ")
+}
+
+/// The text of a hand-back, and whether the graph claim was stored again.
+struct DrawerHandBack {
+    text: String,
+    /// `true` when [`restore_graph_claim`] stored the actor on the node.
+    restored: bool,
+}
+
+/// Drop the named holds, the playbook, and the pending receipt when the
+/// graph claim stayed released.
+///
+/// Those records stay when `hand.restored` is set. That flag is a failed
+/// drawer write whose claim command stored the actor again. A stays line
+/// that names another seat leaves the graph released, so the records go.
+/// When the claim command fails, the graph stays released and the records
+/// go the same way. The failure line stays in `hand.text`.
+/// `preface` is the note for a matched hold. It is printed when the
+/// records go, ahead of the gone-hold lines and the claim-graph line.
+fn commit_drawer_release(
+    hand: DrawerHandBack,
+    node: &str,
+    assignee: &str,
+    drop_first: &[String],
+    preface: &str,
+) -> String {
+    if hand.restored {
+        return hand.text;
+    }
+    for actor in drop_first {
+        drop_hold(actor);
+    }
+    let gone = release_gone_suffix_note(node, assignee);
+    drop_playbook(node);
+    clear_claim_pending(node);
+    let mut said = String::with_capacity(preface.len() + gone.len() + hand.text.len());
+    said.push_str(preface);
+    said.push_str(&gone);
+    said.push_str(&hand.text);
+    said
 }
 
 /// Hand a session node back before it is terminal: ready again, assignee
@@ -49152,17 +49338,33 @@ fn reconcile_older_suffix(node: &str, assignee: &str) -> Result<Option<String>> 
 /// A node the claim graph no longer holds (a lease reclaim freed it, the
 /// graph never had it) still hands back a tracker heading left `STARTED`
 /// under this holder or under nobody.
-/// A node a completion already ended is left as it is, and the release
-/// prints nothing for it beyond the lines naming the gone older-tag records
-/// it drops.
-/// Those lines are printed, and `ljos release` leaves the tracker file
-/// unchanged.
+/// A node a completion already ended is left as it is.
+/// The release prints the lines naming the gone older-tag records it drops,
+/// and it leaves a live heading unchanged.
+/// A non-ledger snapshot the log has already released is still handed back.
 /// A hold this seat left under an older `SEAT@TAG` is released with the
 /// node on a successful `ljos release ISSUE` under this seat, the bare seat
 /// included, when the tracker names nobody or this seat.
 /// When the tracker gives the ticket to another seat, the release keeps
 /// every gone older-tag record of this seat other than the one the claim
 /// graph names.
+/// That named record stays when a failed drawer write puts the graph
+/// claim back.
+/// A per-issue drawer that names another seat, including an older tag, is
+/// named and left in place before the claim graph is released. That holds
+/// when the board names nobody and when it names this seat. An older
+/// `SEAT@TAG` of this seat on that drawer is this seat, so the drawer is
+/// handed back with the graph node when that node is this seat's actor.
+/// That hand-back waits until the snapshot can be spliced. When the
+/// snapshot fails to parse, or the snapshot has no heading for this
+/// issue, the later prop stays and the sitting stays open.
+/// An actor that belongs to another seat stays when a released
+/// non-ledger snapshot is cleared and the board names nobody.
+/// This seat's actor, including the bare seat, is released with that
+/// snapshot.
+/// A ledger project keeps the finish path it has now. A board whose log
+/// has not released a snapshot keeps the refusal it had. A file whose
+/// read fails keeps the stays line and the graph node.
 ///
 /// # Errors
 ///
@@ -49173,51 +49375,124 @@ fn reconcile_older_suffix(node: &str, assignee: &str) -> Result<Option<String>> 
 /// releasing actor has no hold file on that ticket, and this seat has no
 /// gone same-seat hold, are refused before a node is minted.
 pub fn release(node: &str, assignee: &str) -> Result<String> {
+    release_node(node, assignee, false)
+}
+
+/// Release one node.
+///
+/// `from_finish` is set when `ljos finish` is the caller. A finished node
+/// whose tracker names another seat is a refusal on that path, and the
+/// sitting stays open. `ljos release` keeps the gone-hold lines.
+fn release_node(node: &str, assignee: &str, from_finish: bool) -> Result<String> {
     // A blank id hashes to one node nobody named. Asking the claim graph
     // about it waits as long as the graph takes, and a release of it
     // reports success.
     if node.trim().is_empty() {
         bail!("release: the id is empty; pass a tracker id, or a 32-hex claim-graph id");
     }
+    // `tracker_claimed_by` parses the project file. A fifo stays open until
+    // a writer arrives, and a parse error is dropped, so the check that
+    // refuses an unreadable file has to run before that parse.
+    if let Some(line) = unreadable_board_stays(node, assignee) {
+        return Ok(line);
+    }
+    // A board that parses can still hide a ledger file whose fold stops.
+    // Name the claim that file still has, and leave the graph where it is.
+    // A file that folds, a fifo, and an unreadable file stay on the paths
+    // they already have.
+    if let Some(line) = stopped_ledger_fold_stays(node, assignee) {
+        let mut line = line;
+        if !line.ends_with('\n') {
+            line.push('\n');
+        }
+        return Ok(line);
+    }
+    // The per-issue file can name the holder the board no longer does.
+    // Another seat there, and a file that cannot be read, keep the graph
+    // node. A board that names some other seat keeps the send message.
+    if tracker_claimed_by(node).is_none_or(|who| same_claimed_seat(&who, assignee, node)) {
+        // This call already ran [`stopped_ledger_fold_stays`]. The quiet
+        // preview and `hand_back` still ask through [`unstamp_refuses`].
+        if let Ok(Some(line)) = release_unstamp_preview(node, assignee) {
+            let mut line = line;
+            if !line.ends_with('\n') {
+                line.push('\n');
+            }
+            return Ok(line);
+        }
+    }
     if let Some(said) = reconcile_older_suffix(node, assignee)? {
-        clear_claim_pending(node);
+        // The pending receipt stays when the graph claim was put back.
+        // A missing node whose hand-back did not land keeps it too.
+        // Any other reconcile return cleared it, or clears it here.
+        if !drawer_claim_stayed(&said) {
+            clear_claim_pending(node);
+        }
         return Ok(said);
     }
     release_refused_before_mint(node, assignee)?;
     let id = node_for(node)?;
     let actor = work_id(&occupancy_scope(assignee, node));
-    let said = match run_captured("claimdag", &["release", &id, "--actor", &actor]) {
+    // claimdag 0.10.0 releases a claimed or running node and exits 0 for
+    // a foreign actor. The warning is `not-assignee` on stderr. It names
+    // the holder (`allow`, `warn`, `not-assignee`, then the release line),
+    // and the command still exits 0, so matching the warning would skip
+    // the branch below. The release has already cleared that holder.
+    // Claiming the named holder again fails when the node has an
+    // unfinished dependency or the assignee is already busy, and the node
+    // is left ready with nobody on it. That claim stays off this path.
+    // Leave the live foreign holder as `get` reported it and take the
+    // branch. A holder who takes the node after `get` reported this seat,
+    // or nobody, is freed by the release that follows. The warning names
+    // that holder, and the same claim stays off. A finished node is
+    // `done`, `failed`, or `cancelled`, so this check leaves it on the
+    // release path.
+    let foreign_live = run_captured("claimdag", &["get", &id])
+        .ok()
+        .is_some_and(|got| {
+            graph_get_is_live(&got.stdout)
+                && holder_of(&got.stdout).is_some_and(|holder| holder != actor)
+        });
+    let said = if foreign_live {
+        Err(anyhow::anyhow!("release: not assignee"))
+    } else {
+        run_captured("claimdag", &["release", &id, "--actor", &actor])
+    };
+    let said = match said {
         Ok(said) => said,
         Err(e) if e.to_string().contains("not assignee") => {
             if let Some((holder, hold)) = same_seat_hold(&id, &actor, assignee) {
                 let said = run_captured("claimdag", &["release", &id, "--actor", &holder])?;
-                drop_hold(&holder);
                 // The matched note names the actor the graph held.
                 // A further gone `SEAT@TAG` of this seat follows that note.
                 // The claim-graph line stays after both.
-                let extra = release_gone_suffix_note(node, assignee);
-                drop_playbook(node);
-                clear_claim_pending(node);
-                return Ok(with_unstamp_for(
-                    format!(
-                        "{}{}{}",
-                        same_seat_note(node, "released", &hold),
-                        extra,
-                        said.stdout
-                    ),
+                // Those records stay only when the failed write put the
+                // graph claim back.
+                let preface = same_seat_note(node, "released", &hold);
+                let out = unstamp_after_release(
+                    said.stdout,
                     node,
                     &id,
+                    &holder,
                     &hold.assignee,
                     assignee,
                     true,
                     false,
+                );
+                return Ok(commit_drawer_release(
+                    out,
+                    node,
+                    assignee,
+                    std::slice::from_ref(&holder),
+                    &preface,
                 ));
             }
-            // The tracker or a hold record names this seat under its other
-            // form (a git hook recorded the bare seat, `ljos claim` the
-            // `SEAT@TAG`), or an older holder of this seat: hand it back
-            // under the name that holds it when no live conversation on
-            // this host still owns it.
+            // The tracker, a hold record, or the per-issue drawer names this
+            // seat under its other form (a git hook recorded the bare seat,
+            // `ljos claim` the `SEAT@TAG`), or an older holder of this seat:
+            // hand it back under the name that holds it when no live
+            // conversation on this host still owns it. The drawer is not a
+            // reason to release a graph the board gives to another seat.
             let Some(holder) = run_captured("claimdag", &["get", id.as_str()])
                 .ok()
                 .and_then(|g| holder_of(&g.stdout))
@@ -49231,25 +49506,74 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
                 bail!("{}", held_by_another_message(node, assignee, &live, true));
             }
             let tracker = tracker_claimed_by(node);
+            let drawer = if tracker
+                .as_deref()
+                .is_none_or(|who| same_claimed_seat(who, assignee, node))
+            {
+                per_issue_same_seat_names(node, assignee)
+            } else {
+                Vec::new()
+            };
             let named: Vec<String> = hold
                 .as_ref()
                 .map(|h| h.assignee.clone())
                 .into_iter()
                 .chain(tracker.clone())
+                .chain(drawer)
                 .collect();
             if !named.iter().any(|n| same_claimed_seat(n, assignee, node)) {
-                bail!(
-                    "{}",
-                    not_assignee_message(node, assignee, hold.as_ref(), tracker.as_deref())
+                // The send message stays when the board names another seat.
+                // Nobody on the board clears a non-ledger snapshot the log
+                // has already released. Another seat's graph actor stays.
+                // This seat's actor, including the bare seat, is released.
+                // A ledger project, and a board with no released snapshot,
+                // keep the refusal they had.
+                let released_foreign =
+                    tracker.is_none() && released_foreign_snapshot(node, assignee);
+                let actor_ours = graph_actor_is_this_seat(&holder, assignee, node, &named);
+                if released_foreign && !actor_ours {
+                    return release_drawer_keep_foreign_graph(
+                        node,
+                        assignee,
+                        hold.as_ref(),
+                        tracker.as_deref(),
+                    );
+                }
+                if !released_foreign {
+                    bail!(
+                        "{}",
+                        not_assignee_message(node, assignee, hold.as_ref(), tracker.as_deref())
+                    );
+                }
+            }
+            // The board and a hold record may take the graph node over, as
+            // they did before the drawer joined `named`. The drawer alone
+            // may not. Its older tag releases the node only when the actor
+            // is that tag, the bare seat, or this conversation. Another
+            // seat's actor stays, and the drawer is still handed back.
+            let tracker_ours = tracker
+                .as_deref()
+                .is_some_and(|who| same_claimed_seat(who, assignee, node));
+            let hold_ours = hold.as_ref().is_some_and(|held| {
+                same_claimed_seat(&held.assignee, assignee, node)
+                    || same_claimed_seat(&held.seat, assignee, node)
+            });
+            if !tracker_ours
+                && !hold_ours
+                && !graph_actor_is_this_seat(&holder, assignee, node, &named)
+            {
+                return release_drawer_keep_foreign_graph(
+                    node,
+                    assignee,
+                    hold.as_ref(),
+                    tracker.as_deref(),
                 );
             }
             let said = run_captured("claimdag", &["release", &id, "--actor", &holder])?;
-            drop_hold(&holder);
             // `took over from` stays ahead of the gone older-tag note.
             // The claim-graph line stays after that note.
-            let extra = release_gone_suffix_note(node, assignee);
-            drop_playbook(node);
-            clear_claim_pending(node);
+            // Those records stay only when the failed write put the
+            // graph claim back.
             let old = hold
                 .as_ref()
                 .map(|h| unscoped_holder(&h.assignee, node).to_string())
@@ -49264,19 +49588,50 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
                 .map(|o| format!("took over from {o}\n"))
                 .unwrap_or_default();
             let stamped = tracker.as_deref().unwrap_or(assignee);
-            return Ok(with_unstamp_for(
-                format!("{prefix}{extra}{}", said.stdout),
+            let out = unstamp_after_release(
+                said.stdout,
                 node,
                 &id,
+                &holder,
                 stamped,
                 assignee,
                 true,
                 prefix.is_empty(),
+            );
+            return Ok(commit_drawer_release(
+                out,
+                node,
+                assignee,
+                std::slice::from_ref(&holder),
+                &prefix,
             ));
         }
         Err(e) => {
             let text = e.to_string();
             if finished_release_refusal(&text) {
+                // A released snapshot is not a live heading. The log
+                // already dropped that claim, so finish and release both
+                // hand the snapshot back and leave the finished node.
+                // A tracker that still names a seat keeps the gone-hold
+                // lines below.
+                if tracker_claimed_by(node).is_none() && released_foreign_snapshot(node, assignee) {
+                    // The gone-hold branch below drops this seat's hold.
+                    // The snapshot clear takes the same drop: the caller
+                    // is finished with the node, and the hold file would
+                    // keep naming them.
+                    drop_hold(&actor);
+                    return release_drawer_keep_foreign_graph(node, assignee, None, None);
+                }
+                // Finish names the other seat once this release has seen a
+                // finished node. The early get can fail and still reach
+                // this branch. `ljos release` keeps the gone-hold lines.
+                if from_finish {
+                    if let Some(who) = tracker_claimed_by(node)
+                        .filter(|who| !same_claimed_seat(who, assignee, node))
+                    {
+                        bail!("{}", not_assignee_message(node, assignee, None, Some(&who)));
+                    }
+                }
                 // A finished node prints the lines naming the gone
                 // older-tag records it drops.
                 let note = if tracker_claimed_by(node)
@@ -49307,7 +49662,20 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
                 bail!("{}", held_by_another_message(node, assignee, &live, true));
             }
             return match unstamp_tracker(node, assignee, true) {
-                Ok(Some(line)) if !line.contains(" stays claimed by ") => {
+                Ok(Some(line)) => {
+                    if line.contains(" stays claimed by ") {
+                        // The line names the holder that remains: another
+                        // seat's per-issue drawer, or this seat when the
+                        // file could not be written. With nobody on the
+                        // board, that line stays. With some other seat on
+                        // the board, the send message below stays.
+                        if let Some(who) = tracker_claimed_by(node) {
+                            if !same_claimed_seat(&who, assignee, node) {
+                                bail!("{}", not_assignee_message(node, assignee, None, Some(&who)));
+                            }
+                        }
+                        return Ok(format!("{line}\n"));
+                    }
                     drop_hold(&actor);
                     let gone = drop_gone_suffix_holds(node, assignee);
                     drop_playbook(node);
@@ -49319,12 +49687,6 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
                     Ok(format!(
                         "{prefix}{gone}claim graph: {node} held by nobody ({why})\n{line}\n"
                     ))
-                }
-                Ok(Some(_)) => {
-                    if let Some(who) = tracker_claimed_by(node) {
-                        bail!("{}", not_assignee_message(node, assignee, None, Some(&who)));
-                    }
-                    Err(e)
                 }
                 Ok(None) => {
                     if has_hold_for_actor_on_ticket(&actor, node) {
@@ -49362,15 +49724,25 @@ pub fn release(node: &str, assignee: &str) -> Result<String> {
             };
         }
     };
-    drop_hold(&actor);
-    // A gone older-tag hold is named here when the tracker names nobody or this seat.
-    let gone = release_gone_suffix_note(node, assignee);
-    drop_playbook(node);
-    clear_claim_pending(node);
-    let mut said_out = gone;
-    said_out.push_str(&said.stdout);
-    Ok(with_unstamp_for(
-        said_out, node, &id, assignee, assignee, true, true,
+    // A gone older-tag hold is named when the tracker names nobody or this seat.
+    // The hold, the playbook, and the pending receipt stay when the failed
+    // write put the graph claim back.
+    let out = unstamp_after_release(
+        said.stdout,
+        node,
+        &id,
+        &actor,
+        assignee,
+        assignee,
+        true,
+        true,
+    );
+    Ok(commit_drawer_release(
+        out,
+        node,
+        assignee,
+        std::slice::from_ref(&actor),
+        "",
     ))
 }
 
@@ -49402,12 +49774,104 @@ fn unheld_refusal(text: &str) -> Option<&str> {
 /// newest logbook flip into STARTED, else TODO. A release that left it
 /// STARTED with nobody on it hid it from every ready list.
 ///
+/// A per-issue file beside the board is handed back the same way when its
+/// PROPERTIES drawer holds this claim, including when the board heading is
+/// already unclaimed. That file is written before the board. A file that
+/// cannot be written leaves the board as it was. A board write that fails
+/// puts the per-issue file back, so one copy is not handed back alone.
+/// A ledger project keeps the finish path it has now.
+/// The snapshot migrate copied stays when the log has already released
+/// the claim, and when that snapshot names another seat. The folded log is
+/// the live claim, and the board write is the finish. On any other board,
+/// a log that still holds this seat's claim is handed back once the
+/// snapshot can be spliced. A snapshot that fails to parse, or a snapshot
+/// with no heading for this issue, names that prop and leaves the sitting
+/// open. A log that already released it leaves the drawer snapshot, and
+/// this hand-back clears that snapshot, including when the snapshot names
+/// another seat. Another seat the log still holds, and a snapshot claim
+/// the log has not released, refuses the hand-back.
+///
 /// # Errors
 ///
 /// The tracker not loading or not writing.
 pub fn unstamp_tracker(issue: &str, holder: &str, reopen: bool) -> Result<Option<String>> {
+    unstamp_tracker_in(issue, holder, reopen, true, true)
+}
+
+/// The stays line a hand-back would print, without writing either copy.
+///
+/// The quiet release asks this before it releases the claim graph. A
+/// refusal leaves that graph claim with this seat. `None` means the write
+/// would proceed, or there is nothing to hand back.
+pub(crate) fn unstamp_refuses(issue: &str, holder: &str, reopen: bool) -> Result<Option<String>> {
+    // The quiet preview and `hand_back` have not run
+    // [`stopped_ledger_fold_stays`]. The check stays here so a dry run
+    // names the fold and `hand_back` leaves the graph where it is.
+    // `release` already asked, and [`release_unstamp_preview`] skips it.
+    unstamp_refusal(issue, holder, reopen, true)
+}
+
+/// The stays line inside `release`, after [`stopped_ledger_fold_stays`].
+fn release_unstamp_preview(issue: &str, holder: &str) -> Result<Option<String>> {
+    unstamp_refusal(issue, holder, true, false)
+}
+
+fn unstamp_refusal(
+    issue: &str,
+    holder: &str,
+    reopen: bool,
+    check_stopped_fold: bool,
+) -> Result<Option<String>> {
+    match unstamp_tracker_in(issue, holder, reopen, false, check_stopped_fold)? {
+        Some(line) if line.contains("stays claimed") => Ok(Some(line)),
+        _ => Ok(None),
+    }
+}
+
+fn unstamp_tracker_in(
+    issue: &str,
+    holder: &str,
+    reopen: bool,
+    write: bool,
+    check_stopped_fold: bool,
+) -> Result<Option<String>> {
     let issue = issue.trim();
     let holder = holder.trim();
+    // A directory of mode 000 makes `parse_file` fail while listing sealed
+    // ids, so the spot is missing and the read never reaches the file.
+    // The drawer is still the sitting. Name it before the claim graph moves.
+    if let Some(err) = unsearchable_issues_error(issue) {
+        return Ok(Some(format!(
+            "tracker: {issue} stays claimed by {holder} ({err})"
+        )));
+    }
+    // A project file that is present and cannot be read never reaches
+    // the heading. Mode 000 is one such error. A directory is another.
+    // The parse is dropped, then the router error is dropped, and the
+    // claim graph would move while both copies stay claimed.
+    if let Some(err) = unreadable_board_error(issue) {
+        return Ok(Some(format!(
+            "tracker: {issue} stays claimed by {holder} ({err})"
+        )));
+    }
+    // A ledger issue file that is present and whose read fails never
+    // reaches the folded heading. The board copy still answers a show,
+    // so the claim graph would move and finish would say the sitting
+    // ended. The file still holds the claim.
+    if let Some(err) = unreadable_ledger_issue_error(issue) {
+        return Ok(Some(format!(
+            "tracker: {issue} stays claimed by {holder} ({err})"
+        )));
+    }
+    // The three reads above keep the caller. A readable file whose fold
+    // stops is a different refusal: the line names the claim that remains.
+    // [`unstamp_refuses`] asks. `release` already asked, and its preview
+    // passes `false` so that load stays the one in the stays check.
+    if check_stopped_fold {
+        if let Some(line) = stopped_ledger_fold_stays(issue, holder) {
+            return Ok(Some(line));
+        }
+    }
     let (path, project) = match issue_spot::find(issue) {
         Some(spot) => {
             let path = spot.layout.project_issues_path(&spot.rec().project);
@@ -49421,41 +49885,998 @@ pub fn unstamp_tracker(issue: &str, holder: &str, reopen: bool) -> Result<Option
             (hit.path, hit.project)
         }
     };
-    let said = vissue_core::store::with_issues_lock(&path, || {
+    let said = match vissue_core::store::with_issues_lock(&path, || {
         let mut doc = vissue_core::IssueDoc::parse_file(&project, &path)?;
         let Some(h) = doc.headings.iter_mut().find(|h| h.id == issue) else {
             return Ok(None);
         };
-        let back = if reopen { state_before_claim(h) } else { None };
-        match (h.claimed_by().map(str::to_string), back) {
-            (None, Some(to)) => {
-                h.record_state_change(&to);
-                doc.write()?;
-                Ok(Some(format!(
-                    "tracker: {issue} back to {to}; nobody held it"
-                )))
+        // Taken before the heading is rewritten. A later failure names the
+        // holder the board still shows, or the per-issue tag when the
+        // board shows nobody.
+        let heading_claimed = h.claimed_by().map(str::to_string);
+        let plan = match drawer_file_plan(&path, &project, issue, holder, reopen) {
+            Ok(plan) => plan,
+            Err(err) => {
+                return Ok(Some(stays_claimed_on_failure(
+                    issue,
+                    holder,
+                    heading_claimed.as_deref(),
+                    &err,
+                )));
             }
-            (None, None) => Ok(None),
-            (Some(who), _) if !same_claimed_seat(&who, holder, issue) => Ok(Some(format!(
+        };
+        if let DrawerFilePlan::Stays(who) = &plan {
+            return Ok(Some(format!(
                 "tracker: {issue} stays claimed by {who}, not {holder}"
-            ))),
-            (Some(who), back) => {
-                h.release_claim();
-                if let Some(to) = back {
-                    h.record_state_change(&to);
-                    doc.write()?;
-                    return Ok(Some(format!(
-                        "tracker: {issue} no longer claimed by {who}; back to {to}"
-                    )));
+            )));
+        }
+        let wrote = match hand_back_heading(h, holder, reopen) {
+            DrawerHand::Untouched => None,
+            DrawerHand::Stays(line) => return Ok(Some(line)),
+            DrawerHand::Wrote { line, .. } => Some(line),
+        };
+        // A preview stops before either copy is replaced. The caller
+        // releases the claim graph only when the line is not a refusal,
+        // and writes after that release has succeeded.
+        if !write {
+            return Ok(wrote.or_else(|| drawer_plan_line(&plan)));
+        }
+        // The per-issue file goes first. A failure here has not touched
+        // the board, so the claim still reads as held on both copies.
+        if let Err(err) = apply_drawer_plan(&plan) {
+            return Ok(Some(stays_claimed_on_failure(
+                issue,
+                holder,
+                heading_claimed.as_deref(),
+                &err,
+            )));
+        }
+        let board = if wrote.is_some() { doc.write() } else { Ok(()) };
+        if let Err(err) = board {
+            let err = match restore_drawer_file(&plan) {
+                Ok(()) => err.to_string(),
+                Err(restore_err) => {
+                    format!("{err}; the per-issue file was not restored ({restore_err})")
                 }
-                doc.write()?;
-                Ok(Some(format!(
-                    "tracker: {issue} no longer claimed by {who}; its state stays"
-                )))
+            };
+            return Ok(Some(stays_claimed_on_failure(
+                issue,
+                holder,
+                heading_claimed.as_deref(),
+                &err,
+            )));
+        }
+        remember_handed_drawer(issue, &plan);
+        Ok(wrote.or_else(|| drawer_plan_line(&plan)))
+    }) {
+        Ok(said) => said,
+        // The issues lock is taken before either copy is written. A lock
+        // or a parse that fails leaves the drawer as it stood. The stays
+        // line keeps the graph with this seat, and a failure after the
+        // release is what puts that claim back.
+        Err(err) => {
+            // The lock failed before it was acquired, so the board is still
+            // the file on disk. Read it here, outside that lock.
+            let claimed = tracker_claimed_by(issue);
+            return Ok(Some(unstamp_fault_line(
+                issue,
+                &holder_left_on_failure(issue, holder, claimed.as_deref()),
+                &err,
+            )));
+        }
+    };
+    Ok(said)
+}
+
+/// The name a failed hand-back leaves in place.
+///
+/// A ledger file whose fold stops names the claim that file still has,
+/// including another seat. That name wins when the heading names someone
+/// else: the fold did not produce the heading, so the heading can name a
+/// different seat than the file still holds.
+/// A heading that already shows a holder names the claim on that heading.
+/// The board still shows it when the caller is a later tag of this seat.
+/// An unclaimed heading leaves the caller's name off the stays line. The
+/// per-issue file still holds this seat's older tag, and that tag is who
+/// remains. When this seat has no tag there, the claim the file still
+/// shows is the name, including another seat's snapshot a clear did not
+/// erase. The caller is the name only when the file shows nobody.
+fn holder_left_on_failure(issue: &str, holder: &str, heading_claimed: Option<&str>) -> String {
+    if let Some(who) = ledger_holder_at_stopped_fold(issue) {
+        return who;
+    }
+    if let Some(who) = heading_claimed.map(str::trim).filter(|who| !who.is_empty()) {
+        return who.to_string();
+    }
+    if let Some(who) = per_issue_same_seat_names(issue, holder)
+        .into_iter()
+        .find(|who| same_claimed_seat(who, holder, issue))
+    {
+        return who;
+    }
+    per_issue_claim_still_shown(issue).unwrap_or_else(|| holder.to_string())
+}
+
+/// A stays line for a drawer write that failed, naming who still holds it.
+fn stays_claimed_on_failure(
+    issue: &str,
+    holder: &str,
+    heading_claimed: Option<&str>,
+    err: &str,
+) -> String {
+    let who = holder_left_on_failure(issue, holder, heading_claimed);
+    format!("tracker: {issue} stays claimed by {who} ({err})")
+}
+
+/// A stays line for a lock or parse that failed before the drawer was written.
+fn unstamp_fault_line(issue: &str, holder: &str, err: &vissue_core::Error) -> String {
+    let why = match err {
+        vissue_core::Error::Other(inner) => vissue_core::error::chain_line(inner),
+        other => other.to_string(),
+    };
+    format!("tracker: {issue} stays claimed by {holder} ({why})")
+}
+
+/// What handing one heading back did.
+enum DrawerHand {
+    /// Nobody held it, and it was not a STARTED heading to reopen.
+    Untouched,
+    /// Another seat holds it. The line names that seat.
+    Stays(String),
+    /// The heading was rewritten.
+    Wrote { line: String },
+}
+
+/// Apply the hand-back to `heading` in memory.
+fn hand_back_heading(
+    heading: &mut vissue_core::IssueHeading,
+    holder: &str,
+    reopen: bool,
+) -> DrawerHand {
+    let issue = heading.id.clone();
+    let back = if reopen {
+        state_before_claim(heading)
+    } else {
+        None
+    };
+    match (heading.claimed_by().map(str::to_string), back) {
+        (None, Some(to)) => {
+            heading.record_state_change(&to);
+            DrawerHand::Wrote {
+                line: format!("tracker: {issue} back to {to}; nobody held it"),
             }
         }
-    })?;
-    Ok(said)
+        (None, None) => DrawerHand::Untouched,
+        (Some(who), _) if !same_claimed_seat(&who, holder, &issue) => DrawerHand::Stays(format!(
+            "tracker: {issue} stays claimed by {who}, not {holder}"
+        )),
+        (Some(who), back) => {
+            heading.release_claim();
+            if let Some(to) = back {
+                heading.record_state_change(&to);
+                DrawerHand::Wrote {
+                    line: format!("tracker: {issue} no longer claimed by {who}; back to {to}"),
+                }
+            } else {
+                DrawerHand::Wrote {
+                    line: format!("tracker: {issue} no longer claimed by {who}; its state stays"),
+                }
+            }
+        }
+    }
+}
+
+/// What the per-issue file needs before the board is written.
+enum DrawerFilePlan {
+    /// No per-issue file, or a ledger project left on its own finish path.
+    Skip,
+    /// The holder that remains. The string is that holder.
+    ///
+    /// Another seat is one holder. This seat is the other, when the
+    /// snapshot fails to parse or the snapshot has no heading for this
+    /// issue.
+    Stays(String),
+    /// Replace the file with `text`. `previous` is the text to put back
+    /// when the board write then fails. `line` is the tracker sentence.
+    Rewrite {
+        file: PathBuf,
+        previous: String,
+        text: String,
+        line: String,
+    },
+}
+
+/// The first `:CLAIMED_BY:` line in a snapshot that did not parse.
+///
+/// [`file_fold`] uses this on the ledger path, including a file with no
+/// heading. An empty value is nobody. The drawer clear reads the
+/// properties drawer at the drawer site instead, through
+/// [`unparsed_snapshot_claim`].
+fn raw_claimed_by(snapshot: &str) -> Option<String> {
+    snapshot.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(":CLAIMED_BY:")?;
+        let who = rest.trim();
+        (!who.is_empty()).then(|| who.to_string())
+    })
+}
+
+/// Drop a released claim from a snapshot `IssueDoc::parse` rejected.
+///
+/// The log has already deleted `CLAIMED_BY`. The snapshot line is off
+/// the holder. A stray heading leaves the span `splice_heading` needs
+/// unspliceable, so the claim properties are removed from the text. A
+/// `STARTED` heading goes back to the state its logbook names, or `TODO`.
+fn clear_released_unparsed(
+    file: &Path,
+    text: &str,
+    snapshot: &str,
+    issue: &str,
+    holder: &str,
+    who: &str,
+) -> DrawerFilePlan {
+    let ends_nl = text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let snap_end = snapshot.lines().count().min(lines.len());
+    let (state, changed) = clear_released_span(&mut lines, snap_end, issue);
+    let mut next = lines.join("\n");
+    if ends_nl {
+        next.push('\n');
+    }
+    let line = released_unparsed_line(issue, holder, who, state.as_deref(), changed);
+    DrawerFilePlan::Rewrite {
+        file: file.to_path_buf(),
+        previous: text.to_string(),
+        text: next,
+        line,
+    }
+}
+
+/// Remove the claim properties and restore a `STARTED` heading in `lines`.
+///
+/// `snap_end` is the first line of the ledger log, which stays as written.
+/// The heading is the one whose drawer-site `:ID:` is this issue. When no
+/// heading has that id, the heading that still carries a drawer-site claim
+/// and has no `:ID:` is used. A heading that carries another issue's id
+/// keeps its keyword. The returned state is the one a `STARTED` heading
+/// went back to. Claim lines outside that properties drawer stay.
+/// The name and the clear walk the same span.
+fn clear_released_span(
+    lines: &mut Vec<String>,
+    snap_end: usize,
+    issue: &str,
+) -> (Option<String>, bool) {
+    let spans = heading_spans(lines, snap_end);
+    let Some((from, to)) = heading_for_issue(lines, &spans, issue)
+        .or_else(|| heading_without_id_holding_claim(lines, &spans))
+    else {
+        let mut claim_lines = Vec::new();
+        for &(span_from, span_to) in &spans {
+            claim_lines.extend(read_drawer_site(lines, span_from, span_to).claim_lines);
+        }
+        strip_line_indexes(lines, &claim_lines);
+        return (None, false);
+    };
+    let site = read_drawer_site(lines, from, to);
+    let state = started_keyword(&lines[from]).then(|| state_before_started(&lines[from..to]));
+    if let Some(to_state) = state.as_deref() {
+        lines[from] = retarget_started(&lines[from], to_state);
+    }
+    strip_line_indexes(lines, &site.claim_lines);
+    let changed = state.is_some();
+    (state, changed)
+}
+
+/// Spans of level-one headlines, each running to the next headline after
+/// its drawer site.
+///
+/// A headline inside a greater block or a Babel result is not a span.
+/// A headline inside an earlier heading's drawer stays in that heading.
+/// [`vissue_core::IssueDoc::parse`] ends a heading at the same line.
+fn heading_spans(lines: &[String], snap_end: usize) -> Vec<(usize, usize)> {
+    let limit = snap_end.min(lines.len());
+    let tops = top_headlines(lines, limit);
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < tops.len() {
+        let from = tops[index];
+        let body_start = read_drawer_site(lines, from, limit).body_start;
+        let to = tops
+            .iter()
+            .copied()
+            .find(|&top| top >= body_start)
+            .unwrap_or(limit);
+        spans.push((from, to));
+        index += 1;
+        while index < tops.len() && tops[index] < to {
+            index += 1;
+        }
+    }
+    spans
+}
+
+/// Level-one headlines outside greater blocks and Babel results.
+///
+/// A tab after the star is not one. [`vissue_core::org::is_top_level_headline`]
+/// is the same line.
+fn top_headlines(lines: &[String], limit: usize) -> Vec<usize> {
+    let mut scan = vissue_core::org::OrgScan::new();
+    let mut tops = Vec::new();
+    for (index, line) in lines.iter().take(limit).enumerate() {
+        if scan.observe(line) {
+            continue;
+        }
+        if vissue_core::org::is_top_level_headline(line) {
+            tops.push(index);
+        }
+    }
+    tops
+}
+
+fn heading_for_issue(
+    lines: &[String],
+    spans: &[(usize, usize)],
+    issue: &str,
+) -> Option<(usize, usize)> {
+    spans
+        .iter()
+        .copied()
+        .find(|&(from, to)| read_drawer_site(lines, from, to).id.as_deref() == Some(issue))
+}
+
+/// The first heading that carries a claim and has no `:ID:`.
+///
+/// The id and the claim are the lines in the properties drawer at the
+/// drawer site. A per-issue file can fail to parse because that heading
+/// has no `:ID:`. The claim on that heading is the claim this clear
+/// removes. A heading that carries another issue's id keeps its keyword.
+/// An id on a child heading stays with that child. An id in the body is
+/// not this heading's id.
+fn heading_without_id_holding_claim(
+    lines: &[String],
+    spans: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    spans.iter().copied().find(|&(from, to)| {
+        let site = read_drawer_site(lines, from, to);
+        site.id.is_none() && !site.claim_lines.is_empty()
+    })
+}
+
+fn started_keyword(line: &str) -> bool {
+    keyword_after_stars(line) == Some("STARTED")
+}
+
+fn keyword_after_stars(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches('*').trim_start();
+    let word = rest.split_whitespace().next()?;
+    (!word.is_empty()).then_some(word)
+}
+
+fn retarget_started(line: &str, to_state: &str) -> String {
+    let stars = line.chars().take_while(|mark| *mark == '*').count();
+    let rest = line[stars..].trim_start();
+    let Some(after) = rest.strip_prefix("STARTED") else {
+        return line.to_string();
+    };
+    if !(after.is_empty() || after.starts_with([' ', '\t'])) {
+        return line.to_string();
+    }
+    let gap = line.len() - rest.len();
+    format!("{}{to_state}{after}", &line[..gap])
+}
+
+/// `:ID:`, the claim, and the logbook state at one heading's drawer site.
+struct DrawerSite {
+    id: Option<String>,
+    claim: Option<String>,
+    /// Indexes of `:CLAIMED_BY:` and `:CLAIMED_AT:` lines, including `+`.
+    claim_lines: Vec<usize>,
+    before_started: String,
+    /// First line after the drawer site. A headline before this stays here.
+    body_start: usize,
+}
+
+/// The drawer site of the heading at `from`, bounded by `limit`.
+///
+/// Planning lines come first. Blank lines stay between drawers. A line
+/// that is not a drawer ends the site. Names ignore case, and
+/// indentation is ignored. A later `:ID:` replaces an earlier one, and
+/// `:ID+:` appends. A later `:CLAIMED_BY:` replaces an earlier one, and
+/// `:CLAIMED_BY+:` appends. An empty claim names nobody. The logbook
+/// state is the first flip into `STARTED`, and no flip is `TODO`. A
+/// `:END:` closes a drawer. A headline followed by another drawer ends
+/// an unclosed drawer at that headline.
+/// [`vissue_core::IssueDoc::parse`] reads the same site.
+fn read_drawer_site(lines: &[String], from: usize, limit: usize) -> DrawerSite {
+    let limit = limit.min(lines.len());
+    let mut site = DrawerSite {
+        id: None,
+        claim: None,
+        claim_lines: Vec::new(),
+        before_started: "TODO".to_string(),
+        body_start: limit,
+    };
+    if from >= limit {
+        site.body_start = from;
+        return site;
+    }
+    let mut index = from + 1;
+    while index < limit && !vissue_core::org::parse_planning_line(&lines[index]).is_empty() {
+        index += 1;
+    }
+    let mut id = None;
+    let mut claimed = None;
+    let mut saw_started = false;
+    while index < limit {
+        let trimmed = lines[index].trim();
+        if trimmed.is_empty() {
+            index += 1;
+            continue;
+        }
+        if !vissue_core::org::opens_a_drawer(trimmed) {
+            break;
+        }
+        let properties = trimmed.eq_ignore_ascii_case(":PROPERTIES:");
+        let logbook = trimmed.eq_ignore_ascii_case(":LOGBOOK:");
+        index += 1;
+        let end = drawer_end(lines, index, limit);
+        if properties {
+            let mut cursor = index;
+            while cursor < end {
+                note_site_property(&mut site, &mut id, &mut claimed, cursor, &lines[cursor]);
+                cursor += 1;
+            }
+        }
+        if logbook && !saw_started {
+            let mut cursor = index;
+            while cursor < end {
+                if let Some(state) = started_from_log_line(lines[cursor].trim()) {
+                    site.before_started = state;
+                    saw_started = true;
+                    break;
+                }
+                cursor += 1;
+            }
+        }
+        index = end;
+        if index < limit && lines[index].trim().eq_ignore_ascii_case(":END:") {
+            index += 1;
+        }
+    }
+    site.body_start = index;
+    site.id = id;
+    site.claim = claimed.filter(|value| !value.trim().is_empty());
+    site
+}
+
+/// The index where the drawer whose content starts at `start` stops.
+///
+/// A `:END:` line is that stop. A headline with a later drawer is that
+/// stop too, at the headline. The walk does not pass `limit`.
+/// `vissue_core` reads a drawer up to this bound.
+fn drawer_end(lines: &[String], start: usize, limit: usize) -> usize {
+    let limit = limit.min(lines.len());
+    let mut headline_at = None;
+    let mut index = start;
+    while index < limit {
+        let trimmed = lines[index].trim();
+        if let Some(at) = headline_at.filter(|_| vissue_core::org::opens_a_drawer(trimmed)) {
+            return at;
+        }
+        if headline_at.is_none() && vissue_core::org::is_headline(&lines[index]) {
+            headline_at = Some(index);
+        }
+        if trimmed.eq_ignore_ascii_case(":END:") {
+            return index;
+        }
+        index += 1;
+    }
+    headline_at.unwrap_or(index)
+}
+
+fn note_site_property(
+    site: &mut DrawerSite,
+    id: &mut Option<String>,
+    claimed: &mut Option<String>,
+    index: usize,
+    line: &str,
+) {
+    let Some(rest) = line.trim().strip_prefix(':') else {
+        return;
+    };
+    let Some((raw_key, raw_val)) = rest.split_once(':') else {
+        return;
+    };
+    if raw_key.is_empty() {
+        return;
+    }
+    let (key, append) = vissue_core::org::property_key_and_append(raw_key);
+    if key.is_empty() {
+        return;
+    }
+    let value = raw_val.trim();
+    if key == vissue_core::props::ID {
+        *id = Some(folded_property(id.take(), value, append));
+    } else if key == vissue_core::props::CLAIMED_BY {
+        site.claim_lines.push(index);
+        *claimed = Some(folded_property(claimed.take(), value, append));
+    } else if key == vissue_core::props::CLAIMED_AT {
+        site.claim_lines.push(index);
+    }
+}
+
+/// The value a later property line leaves, the way the parser folds it.
+///
+/// A `+` line appends when a value is already stored. An empty append
+/// leaves that value. A line without `+` replaces it, including an empty
+/// replacement.
+fn folded_property(existing: Option<String>, value: &str, append: bool) -> String {
+    if append {
+        if let Some(mut have) = existing {
+            if !value.is_empty() {
+                if !have.is_empty() {
+                    have.push(' ');
+                }
+                have.push_str(value);
+            }
+            return have;
+        }
+    }
+    value.to_string()
+}
+
+/// The state before the claim, from the first drawer-site logbook flip
+/// into `STARTED`.
+///
+/// The drawers are the ones at the heading's drawer site, top line first,
+/// the same lines [`state_before_claim`] reads. Org's padded state line
+/// counts. A line with no timestamp is not a flip. A terminal `from`, or
+/// no flip, is `TODO`. A headline inside the logbook stays in the drawer.
+/// A logbook in the body is not that state.
+fn state_before_started(block: &[String]) -> String {
+    read_drawer_site(block, 0, block.len()).before_started
+}
+
+/// The previous state on a `STARTED` logbook line, or `None` when the
+/// line is not that flip.
+///
+/// Padding around `from` still splits the two states. A line with no
+/// timestamp is not a flip. A terminal previous state is `TODO`.
+fn started_from_log_line(trimmed: &str) -> Option<String> {
+    let body = trimmed.strip_prefix('-')?.trim_start();
+    let bracket = body.rfind('[')?;
+    if !body[bracket..].contains(']') {
+        return None;
+    }
+    let prefix = body[..bracket].trim().trim_end_matches(',');
+    let rest = prefix.strip_prefix("State ")?;
+    let mut chunks = rest.splitn(2, " from ");
+    let to = chunks.next().unwrap_or("").trim().trim_matches('"');
+    if to != "STARTED" {
+        return None;
+    }
+    let from = chunks
+        .next()
+        .map(|raw| raw.trim().trim_matches('"').to_string());
+    let state = from.filter(|name| {
+        !name.is_empty() && name != "STARTED" && name != "DONE" && name != "CANCELLED"
+    });
+    Some(state.unwrap_or_else(|| "TODO".to_string()))
+}
+
+fn strip_line_indexes(lines: &mut Vec<String>, indexes: &[usize]) {
+    let mut indexes: Vec<usize> = indexes
+        .iter()
+        .copied()
+        .filter(|index| *index < lines.len())
+        .collect();
+    indexes.sort_unstable();
+    indexes.dedup();
+    for index in indexes.into_iter().rev() {
+        lines.remove(index);
+    }
+}
+
+/// The drawer-site claim [`clear_released_span`] removes from `snapshot`.
+///
+/// The heading is the one that clear rewrites. A `:CLAIMED_BY:` in the
+/// body, in a logbook, or on a child heading is not that claim. An
+/// appended `:CLAIMED_BY+:` at the drawer site is that claim. When no
+/// heading matches, the name is the first drawer-site claim the fallback
+/// strips. [`file_fold`] keeps [`raw_claimed_by`], including a file with
+/// no heading.
+fn unparsed_snapshot_claim(snapshot: &str, issue: &str) -> Option<String> {
+    let lines: Vec<String> = snapshot.lines().map(str::to_string).collect();
+    let snap_end = lines.len();
+    let spans = heading_spans(&lines, snap_end);
+    if let Some((from, to)) = heading_for_issue(&lines, &spans, issue)
+        .or_else(|| heading_without_id_holding_claim(&lines, &spans))
+    {
+        return read_drawer_site(&lines, from, to).claim;
+    }
+    spans
+        .into_iter()
+        .find_map(|(from, to)| read_drawer_site(&lines, from, to).claim)
+}
+
+fn released_unparsed_line(
+    issue: &str,
+    holder: &str,
+    who: &str,
+    state: Option<&str>,
+    changed: bool,
+) -> String {
+    if same_claimed_seat(who, holder, issue) {
+        return match state.filter(|_| changed) {
+            Some(state) => {
+                format!("tracker: {issue} no longer claimed by {who}; back to {state}")
+            }
+            None => format!("tracker: {issue} no longer claimed by {who}; its state stays"),
+        };
+    }
+    match state.filter(|_| changed) {
+        Some(state) => format!("tracker: {issue} back to {state}; nobody held it"),
+        None => format!("tracker: {issue}; its state stays"),
+    }
+}
+
+/// Decide the per-issue file. Nothing is written.
+///
+/// A ledger project is [`DrawerFilePlan::Skip`] before its snapshot is
+/// read. The folded board write is that project's finish path. The
+/// snapshot migrate copied stays when the log has already released the
+/// claim, and when that snapshot names another seat. Any other board
+/// treats a later `CLAIMED_BY` prop as the live holder. A snapshot name
+/// is live only when the log has neither set nor deleted that key. This
+/// seat's later prop is handed back once the snapshot can be spliced,
+/// and the snapshot claim is cleared with it. Another seat's later prop
+/// is [`DrawerFilePlan::Stays`] before the snapshot is parsed. A later
+/// prop of either seat is [`DrawerFilePlan::Stays`] when the snapshot
+/// fails to parse, and when the snapshot has no heading for this issue.
+/// The refusal names that prop, including a later prop of this seat.
+/// With no prop, a claim line left in the unparsed snapshot is the
+/// holder, unless the log has already released it. A released snapshot
+/// is cleared even when the snapshot fails to parse. The unclaimed line
+/// stays out while that claim line is still in the file. A snapshot claim
+/// the log has not touched stays.
+fn drawer_file_plan(
+    board: &Path,
+    project: &str,
+    issue: &str,
+    holder: &str,
+    reopen: bool,
+) -> Result<DrawerFilePlan, String> {
+    // The snapshot is the heading migrate copied. Later claims live in the
+    // log, and the folded heading is the one `hand_back_heading` releases.
+    // A seat named only by that snapshot has left the folded log.
+    if vissue_core::ledger::is_ledger(board) {
+        return Ok(DrawerFilePlan::Skip);
+    }
+    if let Some(err) = issues_dir_denied(board) {
+        return Err(err);
+    }
+    let Some(file) = ledger_issue_file(board, issue) else {
+        return Ok(DrawerFilePlan::Skip);
+    };
+    if file == board {
+        return Ok(DrawerFilePlan::Skip);
+    }
+    let text = read_plain_file(&file).map_err(|err| err.to_string())?;
+    let log_who = ledger_log_holds_claim(&text).then(|| folded_claimed_by_of(&text));
+    let log_who = log_who.flatten();
+    // A later prop is the live holder before the snapshot is parsed.
+    // A stray heading fails that parse, and the prop would otherwise
+    // be dropped. Another seat's prop is the refusal. This seat's prop
+    // is handed back once the snapshot can be spliced.
+    if let Some(who) = log_who.as_deref() {
+        if !same_claimed_seat(who, holder, issue) {
+            return Ok(DrawerFilePlan::Stays(who.to_string()));
+        }
+    }
+    // The snapshot is the text above the log. Folding the log into that
+    // text would drop the drawer claim `claimed_by` reads there.
+    let snapshot = match text.split_once("#+VISSUE_LEDGER_LOG:") {
+        Some((left, _)) => left,
+        None => text.as_str(),
+    };
+    let doc = match vissue_core::IssueDoc::parse(project, file.clone(), snapshot) {
+        Ok(doc) => doc,
+        Err(err) => {
+            // The log already released the claim. A stray heading leaves
+            // the span unspliceable, so the snapshot line stays off the holder.
+            if log_cleared_claim(&text) {
+                if let Some(who) = unparsed_snapshot_claim(snapshot, issue) {
+                    return Ok(clear_released_unparsed(
+                        &file, &text, snapshot, issue, holder, &who,
+                    ));
+                }
+            }
+            // The snapshot cannot be spliced. A later prop is the holder
+            // that remains. With no prop, the drawer-site claim is that
+            // holder. A body line and a child heading are not. The parse
+            // error stays when neither a prop nor a site claim is there.
+            if let Some(who) = log_who.or_else(|| unparsed_snapshot_claim(snapshot, issue)) {
+                return Ok(DrawerFilePlan::Stays(who));
+            }
+            return Err(err.to_string());
+        }
+    };
+    let Some(found) = doc.headings.iter().find(|heading| heading.id == issue) else {
+        // The log still names a holder. The snapshot has no heading to
+        // splice, so the hand-back stops and the line names that prop.
+        if let Some(who) = log_who {
+            return Ok(DrawerFilePlan::Stays(who));
+        }
+        return Ok(DrawerFilePlan::Skip);
+    };
+    // The snapshot name is live only when the log has neither set nor
+    // deleted CLAIMED_BY. This seat's prop is handed back, and the
+    // snapshot claim is cleared with it.
+    let foreign = found
+        .claimed_by()
+        .filter(|who| !same_claimed_seat(who, holder, issue))
+        .map(str::to_string);
+    let released_snapshot = foreign.is_some() && log_who.is_none() && log_cleared_claim(&text);
+    let log_replaced_foreign = foreign.is_some() && log_who.is_some();
+    if let Some(who) = foreign.as_deref() {
+        if !released_snapshot && !log_replaced_foreign {
+            return Ok(DrawerFilePlan::Stays(who.to_string()));
+        }
+    }
+    let start = found.line_start;
+    let end = found.line_end;
+    let snapshot_who = found.claimed_by().map(str::to_string);
+    let mut heading = found.clone();
+    drop(doc);
+    if released_snapshot || log_replaced_foreign {
+        heading.release_claim();
+    }
+    match hand_back_heading(&mut heading, holder, reopen) {
+        DrawerHand::Stays(_) => Ok(DrawerFilePlan::Stays(
+            snapshot_who.unwrap_or_else(|| holder.to_string()),
+        )),
+        DrawerHand::Untouched => {
+            if let Some(who) = log_who {
+                let previous = text.clone();
+                let mut next = if log_replaced_foreign {
+                    splice_heading(&text, start, end, &heading.render())
+                } else {
+                    text
+                };
+                append_claim_release(&mut next, &heading.state);
+                return Ok(DrawerFilePlan::Rewrite {
+                    file,
+                    previous,
+                    text: next,
+                    line: format!("tracker: {issue} no longer claimed by {who}; its state stays"),
+                });
+            }
+            if !released_snapshot {
+                return Ok(DrawerFilePlan::Skip);
+            }
+            // The snapshot named another seat, and the heading was not
+            // STARTED, so the state stays. The line must not name that
+            // seat: every takeover site would say this seat took a claim
+            // whose graph actor stays.
+            let previous = text.clone();
+            let next = splice_heading(&text, start, end, &heading.render());
+            Ok(DrawerFilePlan::Rewrite {
+                file,
+                previous,
+                text: next,
+                line: format!("tracker: {issue}; its state stays"),
+            })
+        }
+        DrawerHand::Wrote { mut line, .. } => {
+            // The line has to carry the log's tag. Otherwise a STARTED
+            // snapshot with nobody on it, or an older tag still in the
+            // snapshot, leaves the log holder off the graph release.
+            if let Some(who) = log_who.as_deref() {
+                line = hand_back_line_for_log(&line, issue, who);
+            }
+            let previous = text.clone();
+            let mut next = splice_heading(&text, start, end, &heading.render());
+            if log_who.is_some() {
+                append_claim_release(&mut next, &heading.state);
+            }
+            Ok(DrawerFilePlan::Rewrite {
+                file,
+                previous,
+                text: next,
+                line,
+            })
+        }
+    }
+}
+
+/// Write a [`DrawerFilePlan::Rewrite`]. The tracker commit hears about it
+/// only after the board write has succeeded, from [`remember_handed_drawer`].
+fn apply_drawer_plan(plan: &DrawerFilePlan) -> Result<(), String> {
+    let DrawerFilePlan::Rewrite { file, text, .. } = plan else {
+        return Ok(());
+    };
+    tracker_tmp::replace_file(file, text).map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+/// Put a rewritten per-issue file back to `previous`.
+fn restore_drawer_file(plan: &DrawerFilePlan) -> Result<(), String> {
+    let DrawerFilePlan::Rewrite { file, previous, .. } = plan else {
+        return Ok(());
+    };
+    tracker_tmp::replace_file(file, previous).map_err(|err| err.to_string())
+}
+
+/// Remember a rewritten per-issue file for the tracker commit of `issue`.
+fn remember_handed_drawer(issue: &str, plan: &DrawerFilePlan) {
+    if let DrawerFilePlan::Rewrite { file, .. } = plan {
+        note_handed_drawer(issue, file);
+    }
+}
+
+/// The tracker sentence for a file rewrite, when the board itself wrote none.
+fn drawer_plan_line(plan: &DrawerFilePlan) -> Option<String> {
+    match plan {
+        DrawerFilePlan::Rewrite { line, .. } => Some(line.clone()),
+        DrawerFilePlan::Skip | DrawerFilePlan::Stays(_) => None,
+    }
+}
+
+/// Append the records that drop this seat's claim from a ledger log.
+fn append_claim_release(text: &mut String, state: &str) {
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&ledger_record("prop-del", "CLAIMED_BY"));
+    text.push_str(&ledger_record("prop-del", "CLAIMED_AT"));
+    if !state.is_empty() {
+        text.push_str(&ledger_record("state", state));
+    }
+}
+
+/// One ledger record, `%% OP LEN` then the payload.
+fn ledger_record(op: &str, payload: &str) -> String {
+    format!("%% {op} {}\n{payload}\n", payload.len())
+}
+
+/// `CLAIMED_BY` folded from `text`'s ledger log, if the log holds one.
+fn folded_claimed_by_of(text: &str) -> Option<String> {
+    let (_, log) = text.split_once("#+VISSUE_LEDGER_LOG:")?;
+    folded_claimed_by(log)
+}
+
+/// Whether the ledger log after `#+VISSUE_LEDGER_LOG:` still holds `CLAIMED_BY`.
+///
+/// Records fold in order. A later `prop-del` clears an earlier `prop`.
+/// The PROPERTIES drawer above the mark is not the log. A log with no
+/// current claim returns false, including one that already released it.
+fn ledger_log_holds_claim(text: &str) -> bool {
+    let Some((_, log)) = text.split_once("#+VISSUE_LEDGER_LOG:") else {
+        return false;
+    };
+    folded_claimed_by(log).is_some()
+}
+
+/// `CLAIMED_BY` after folding `prop` and `prop-del` records in `log`.
+fn folded_claimed_by(log: &str) -> Option<String> {
+    fold_log_claim(log).who
+}
+
+/// Whether `text`'s log has dropped `CLAIMED_BY` and not set it again.
+///
+/// An empty log has not released anything: the snapshot claim is the live
+/// one. An empty later prop is nobody, the same as a delete. A later prop
+/// of a holder puts the claim back, so the snapshot is not stale.
+fn log_cleared_claim(text: &str) -> bool {
+    let Some((_, log)) = text.split_once("#+VISSUE_LEDGER_LOG:") else {
+        return false;
+    };
+    fold_log_claim(log).cleared
+}
+
+/// The folded `CLAIMED_BY`, and whether a delete or an empty prop left it unset.
+struct FoldedClaim {
+    who: Option<String>,
+    cleared: bool,
+}
+
+/// Fold `prop` and `prop-del` records for `CLAIMED_BY` in `log`.
+fn fold_log_claim(log: &str) -> FoldedClaim {
+    let bytes = log.as_bytes();
+    let mut index = 0usize;
+    let mut claimed: Option<String> = None;
+    let mut cleared = false;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index] == b'\n' || bytes[index] == b'\r') {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        if !bytes[index..].starts_with(b"%% ") {
+            index = match bytes[index..].iter().position(|byte| *byte == b'\n') {
+                Some(relative) => index + relative + 1,
+                None => bytes.len(),
+            };
+            continue;
+        }
+        let header_end = match bytes[index..].iter().position(|byte| *byte == b'\n') {
+            Some(relative) => index + relative,
+            None => break,
+        };
+        let Ok(header) = std::str::from_utf8(&bytes[index..header_end]) else {
+            break;
+        };
+        if header.len() < 3 {
+            break;
+        }
+        let mut parts = header[3..].split_whitespace();
+        let Some(op) = parts.next() else {
+            break;
+        };
+        let Some(len) = parts.next().and_then(|raw| raw.parse::<usize>().ok()) else {
+            break;
+        };
+        let payload_start = header_end + 1;
+        let payload_end = payload_start.saturating_add(len);
+        if payload_end > bytes.len() {
+            break;
+        }
+        let Ok(payload) = std::str::from_utf8(&bytes[payload_start..payload_end]) else {
+            break;
+        };
+        index = payload_end;
+        if index < bytes.len() && bytes[index] == b'\n' {
+            index += 1;
+        }
+        if op == "prop" {
+            if let Some((key, value)) = payload.split_once('\n') {
+                if key == "CLAIMED_BY" {
+                    let value = value.trim();
+                    if value.is_empty() {
+                        claimed = None;
+                        cleared = true;
+                    } else {
+                        cleared = false;
+                        claimed = Some(value.to_string());
+                    }
+                }
+            }
+        } else if op == "prop-del" && payload.trim() == "CLAIMED_BY" {
+            claimed = None;
+            cleared = true;
+        }
+    }
+    FoldedClaim {
+        who: claimed,
+        cleared,
+    }
+}
+
+/// `text` with the heading that occupied lines `start` through `end`
+/// replaced by `rendered`. `start` is the 1-based first line. `end` is the
+/// 1-based last line. Lines outside that span are copied as they were.
+fn splice_heading(text: &str, start: usize, end: usize, rendered: &str) -> String {
+    let ends_nl = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    let from = start.saturating_sub(1);
+    let to = end.min(lines.len());
+    if from > lines.len() || from > to {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    if from > 0 {
+        out.push_str(&lines[..from].join("\n"));
+        out.push('\n');
+    }
+    out.push_str(rendered.trim_end());
+    out.push('\n');
+    if to < lines.len() {
+        out.push_str(&lines[to..].join("\n"));
+        if ends_nl {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Whether `ljos release` writes a tracker release after printing `said`.
@@ -49471,9 +50892,14 @@ pub fn unstamp_tracker(issue: &str, holder: &str, reopen: bool) -> Result<Option
 /// handed back, when the tracker names nobody, no live hold of another
 /// conversation is on the ticket, and there is no heading to hand back.
 /// Those lines stay off the tracker logbook.
+/// A `stays claimed by` line leaves the heading as it stood.
+/// That refusal stays off the tracker logbook too.
 /// Any other non-empty release text is a tracker release.
 #[must_use]
 pub fn release_persists_tracker(said: &str) -> bool {
+    if said.lines().any(|line| line.contains(" stays claimed by ")) {
+        return false;
+    }
     said.lines()
         .any(|line| !line.is_empty() && !gone_suffix_name_line(line))
 }
@@ -49505,6 +50931,1038 @@ fn state_before_claim(h: &vissue_core::IssueHeading) -> Option<String> {
         .and_then(|e| e.from_state.clone())
         .filter(|s| !s.is_empty() && s != "STARTED" && s != "DONE" && s != "CANCELLED");
     Some(before.unwrap_or_else(|| "TODO".to_string()))
+}
+
+/// Board path and project for `issue`, or `None` when the tracker has no
+/// such heading. A tracker that cannot be opened is `None` as well.
+fn per_issue_board(issue: &str) -> Option<(std::path::PathBuf, String)> {
+    if let Some(spot) = issue_spot::find(issue) {
+        let path = spot.layout.project_issues_path(&spot.rec().project);
+        return Some((path, spot.rec().project.clone()));
+    }
+    let layout = vissue_core::Layout::resolve(None, None).ok()?;
+    let hit = vissue_core::Router::load(layout)
+        .ok()?
+        .find_by_id(issue)
+        .ok()?;
+    Some((hit.path, hit.project))
+}
+
+/// Whether `actor` is the claim-graph assignee of `name` for this seat.
+///
+/// `name` has to be this seat, including an older `SEAT@TAG`. The actor is
+/// the hash [`occupancy_scope`] gives that name, or the name [`claim_holder`]
+/// stores when it rewrites the seat.
+fn actor_matches_holder(actor: &str, name: &str, assignee: &str, node: &str) -> bool {
+    if !same_claimed_seat(name, assignee, node) {
+        return false;
+    }
+    let mut forms = vec![name.trim().to_string()];
+    let unscoped = unscoped_holder(name, node);
+    if unscoped != name.trim() {
+        forms.push(unscoped.to_string());
+    }
+    if let Ok(held) = claim_holder(name) {
+        if !forms.iter().any(|form| form == &held) {
+            forms.push(held);
+        }
+    }
+    forms
+        .iter()
+        .any(|form| actor == work_id(&occupancy_scope(form, node)))
+}
+
+/// Whether `actor` is an assignee this seat can release.
+///
+/// The current tag, the bare seat, and every same-seat name in `names`
+/// count. Another seat's actor does not, even when one of those names is
+/// why the takeover was considered.
+fn graph_actor_is_this_seat(actor: &str, assignee: &str, node: &str, names: &[String]) -> bool {
+    if actor_matches_holder(actor, assignee, assignee, node) {
+        return true;
+    }
+    let bare = canonical_seat_name(assignee);
+    if !bare.is_empty() && actor == work_id(&occupancy_scope(&bare, node)) {
+        return true;
+    }
+    names
+        .iter()
+        .any(|name| actor_matches_holder(actor, name, assignee, node))
+}
+
+/// A non-ledger snapshot that still names another seat after the log
+/// released that claim.
+///
+/// A ledger project is false, and so is a board whose log has not released
+/// a snapshot. Those two keep the refusal they had.
+fn released_foreign_snapshot(issue: &str, holder: &str) -> bool {
+    let Some((board, project)) = per_issue_board(issue) else {
+        return false;
+    };
+    if vissue_core::ledger::is_ledger(&board) {
+        return false;
+    }
+    let Some(file) = ledger_issue_file(&board, issue) else {
+        return false;
+    };
+    if file == board {
+        return false;
+    }
+    let Ok(text) = read_plain_file(&file) else {
+        return false;
+    };
+    if ledger_log_holds_claim(&text) || !log_cleared_claim(&text) {
+        return false;
+    }
+    let Some((snapshot, _)) = text.split_once("#+VISSUE_LEDGER_LOG:") else {
+        return false;
+    };
+    let Ok(doc) = vissue_core::IssueDoc::parse(&project, file, snapshot) else {
+        // A stray heading leaves the claim out of the parse. The log
+        // already dropped it, so another seat on the drawer-site line
+        // stays off it. A body line and a child heading do not count.
+        return unparsed_snapshot_claim(snapshot, issue)
+            .is_some_and(|who| !same_claimed_seat(&who, holder, issue));
+    };
+    doc.headings.iter().any(|heading| {
+        heading.id == issue
+            && heading
+                .claimed_by()
+                .is_some_and(|who| !same_claimed_seat(who, holder, issue))
+    })
+}
+
+/// Hand the drawer back and leave a graph node another seat holds.
+///
+/// The board names nobody. The actor `claimdag get` returned is not
+/// this seat's, so the release stops. A stays line from the write is
+/// returned as it stands. With nothing to hand back, the caller gets
+/// the same refusal as a foreign graph.
+fn release_drawer_keep_foreign_graph(
+    node: &str,
+    assignee: &str,
+    hold: Option<&Hold>,
+    tracker: Option<&str>,
+) -> Result<String> {
+    match unstamp_tracker(node, assignee, true)? {
+        Some(line) if line.contains(" stays claimed by ") => {
+            let mut line = line;
+            if !line.ends_with('\n') {
+                line.push('\n');
+            }
+            Ok(line)
+        }
+        Some(line) => {
+            // Gone records of this seat are local. The other seat's actor
+            // is not among them, and its hold file stays.
+            let gone = release_gone_suffix_note(node, assignee);
+            drop_playbook(node);
+            clear_claim_pending(node);
+            let prefix = unstamped_old_holder(&line)
+                .and_then(|who| took_over_from(who, assignee, node))
+                .map(|old| format!("took over from {old}\n"))
+                .unwrap_or_default();
+            Ok(format!("{prefix}{gone}{line}\n"))
+        }
+        None => bail!("{}", not_assignee_message(node, assignee, hold, tracker)),
+    }
+}
+
+/// This seat's names on the per-issue drawer, including an older tag.
+///
+/// Empty when that drawer names another seat, names nobody, or the read
+/// fails. A read error is the stays line from [`unstamp_refuses`], asked
+/// before this. The hand-back line contributes its holder. A snapshot tag
+/// of this seat that differs from the log's tag joins too, so a graph node
+/// still held under the snapshot releases. A ledger project contributes
+/// nothing. Its finish path reads the folded log, and this release leaves
+/// the snapshot out.
+fn per_issue_same_seat_names(issue: &str, holder: &str) -> Vec<String> {
+    let Some((path, project)) = per_issue_board(issue) else {
+        return Vec::new();
+    };
+    let Ok(plan) = drawer_file_plan(&path, &project, issue, holder, true) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    match &plan {
+        DrawerFilePlan::Stays(who) if same_claimed_seat(who, holder, issue) => {
+            names.push(who.clone());
+        }
+        DrawerFilePlan::Rewrite { line, .. } => {
+            if let Some(who) = unstamped_old_holder(line) {
+                if same_claimed_seat(who, holder, issue) {
+                    names.push(who.to_string());
+                }
+            }
+        }
+        DrawerFilePlan::Stays(_) | DrawerFilePlan::Skip => return names,
+    }
+    if let Some(older) = snapshot_same_seat(&path, &project, issue, holder) {
+        if !names.contains(&older) {
+            names.push(older);
+        }
+    }
+    if let Some(logged) = log_same_seat(&path, issue, holder) {
+        if !names.contains(&logged) {
+            names.push(logged);
+        }
+    }
+    names
+}
+
+/// Put `who` on a hand-back line whose holder is missing or different.
+///
+/// A STARTED snapshot with nobody on it says nobody held it. A snapshot
+/// that still shows an older tag names that tag. The log's tag is the
+/// holder the graph release has to see.
+fn hand_back_line_for_log(line: &str, issue: &str, who: &str) -> String {
+    if unstamped_old_holder(line).is_some_and(|old| old == who) {
+        return line.to_string();
+    }
+    if let Some((_, rest)) = line.split_once(" back to ") {
+        let state = rest.split(';').next().unwrap_or("").trim();
+        if !state.is_empty() {
+            return format!("tracker: {issue} no longer claimed by {who}; back to {state}");
+        }
+    }
+    if line.contains("its state stays") {
+        return format!("tracker: {issue} no longer claimed by {who}; its state stays");
+    }
+    line.to_string()
+}
+
+/// The claim a per-issue file still shows, including another seat.
+///
+/// A ledger project returns nothing. Its finish path reads the folded
+/// board, and a snapshot the log already released stays out of the name.
+/// A log that still holds a claim is that claim. A log that released one
+/// leaves the snapshot line, which a failed clear has not erased.
+fn per_issue_claim_still_shown(issue: &str) -> Option<String> {
+    let (path, project) = per_issue_board(issue)?;
+    if vissue_core::ledger::is_ledger(&path) {
+        return None;
+    }
+    let file = ledger_issue_file(&path, issue)?;
+    if file == path {
+        return None;
+    }
+    let text = read_plain_file(&file).ok()?;
+    if let Some(who) = folded_claimed_by_of(&text) {
+        let who = who.trim();
+        if !who.is_empty() {
+            return Some(who.to_string());
+        }
+    }
+    let snapshot = match text.split_once("#+VISSUE_LEDGER_LOG:") {
+        Some((left, _)) => left,
+        None => text.as_str(),
+    };
+    if let Ok(doc) = vissue_core::IssueDoc::parse(&project, file, snapshot) {
+        return doc
+            .headings
+            .iter()
+            .find(|heading| heading.id == issue)
+            .and_then(|heading| heading.claimed_by())
+            .map(str::trim)
+            .filter(|who| !who.is_empty())
+            .map(str::to_string);
+    }
+    unparsed_snapshot_claim(snapshot, issue)
+}
+
+/// This seat's `CLAIMED_BY` on the snapshot above the ledger log.
+///
+/// A ledger project returns `None`. The folded log is the live holder
+/// there, and this release leaves the snapshot out of the names.
+fn snapshot_same_seat(board: &Path, project: &str, issue: &str, holder: &str) -> Option<String> {
+    if vissue_core::ledger::is_ledger(board) {
+        return None;
+    }
+    let file = ledger_issue_file(board, issue)?;
+    if file == board {
+        return None;
+    }
+    let text = read_plain_file(&file).ok()?;
+    let snapshot = match text.split_once("#+VISSUE_LEDGER_LOG:") {
+        Some((left, _)) => left,
+        None => text.as_str(),
+    };
+    let doc = vissue_core::IssueDoc::parse(project, file, snapshot).ok()?;
+    let who = doc
+        .headings
+        .iter()
+        .find(|heading| heading.id == issue)
+        .and_then(|heading| heading.claimed_by())?
+        .to_string();
+    same_claimed_seat(&who, holder, issue).then_some(who)
+}
+
+/// This seat's folded `CLAIMED_BY` in the per-issue log.
+fn log_same_seat(board: &Path, issue: &str, holder: &str) -> Option<String> {
+    if vissue_core::ledger::is_ledger(board) {
+        return None;
+    }
+    let file = ledger_issue_file(board, issue)?;
+    let text = read_plain_file(&file).ok()?;
+    let who = folded_claimed_by_of(&text)?;
+    same_claimed_seat(&who, holder, issue).then_some(who)
+}
+
+/// The error from listing `issue`'s `issues` directory, when that list is
+/// refused. The project file is enough to name the directory. A parse is
+/// not, because listing sealed ids fails first and the spot is then missing.
+fn unsearchable_issues_error(issue: &str) -> Option<String> {
+    let project = issue_spot::project_of(issue)?;
+    let layout = vissue_core::Layout::resolve(None, None).ok()?;
+    let board = layout.project_issues_path(project);
+    issues_dir_denied(&board)
+}
+
+/// `Some` when `board`'s `issues` directory is there and cannot be listed.
+/// A missing directory is `None`: there is no per-issue file to refuse.
+fn issues_dir_denied(board: &Path) -> Option<String> {
+    let dir = board.parent()?.join("issues");
+    match std::fs::read_dir(&dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Some(err.to_string()),
+        _ => None,
+    }
+}
+
+/// `Some` when `issue`'s project file is present and a read of it fails.
+///
+/// A missing file is `None`: there is no heading to refuse. Every other
+/// read error is the same refusal. The read is [`read_plain_file`], so a
+/// fifo, a socket, or a device is refused without being opened, and a
+/// directory fails when its bytes are read. Mode `000` is one refusal. A
+/// symlink that points at itself fails while the path is followed. A link
+/// with no target is `NotFound` while the path is still there, so it is
+/// the same refusal. `find` drops the parse, and the router error is
+/// dropped after that, so the file used to look like a tracker with
+/// nothing to hand back.
+///
+/// A readable ledger board stays on `ledger::load`. That load still reads
+/// a board `IssueDoc::parse` rejects, and it is the finish path. The load
+/// reads every issue file with `read_to_string`,
+/// which waits on a fifo, so those files are refused first. When the
+/// board does not parse and the load fails, that failure is the stays
+/// line: `find` drops it, and release would free the graph.
+fn unreadable_board_error(issue: &str) -> Option<String> {
+    let board = project_board_path(issue)?;
+    match read_plain_file(&board) {
+        Ok(text) => {
+            if vissue_core::ledger::is_ledger(&board) {
+                if let Some(err) = unreadable_ledger_dir(&board) {
+                    return Some(err);
+                }
+                if board_parse_error(issue, &board, &text).is_some() {
+                    ledger_load_failure(issue, &board)
+                } else {
+                    None
+                }
+            } else {
+                board_parse_error(issue, &board, &text)
+            }
+        }
+        Err(err) => open_failure_on_present_file(err, &board),
+    }
+}
+
+/// `Some` when a ledger issue file would wait to be read.
+///
+/// `ledger::load` opens every non-dot `*.org` file under `issues/` with
+/// `read_to_string`. A fifo, a socket, or a device waits there. `stat`
+/// returns at once, and [`read_plain_file`] then refuses the file without
+/// opening it. Mode `000` and a directory fail inside the load, which is
+/// the stays line when the board does not parse.
+fn unreadable_ledger_dir(board: &Path) -> Option<String> {
+    let dir = board.parent()?.join("issues");
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".org") {
+            continue;
+        }
+        if !waits_to_read(&path) {
+            continue;
+        }
+        if let Err(err) = read_plain_file(&path) {
+            return open_failure_on_present_file(err, &path);
+        }
+    }
+    None
+}
+
+/// `Some` when this issue's file is present and `ledger::load` fails.
+///
+/// A missing file is `None`: there is no fold to refuse, and find reports
+/// that the issue is not there. A load that succeeds is `None`: the issue
+/// files still fold, and the hand-back appends the release without
+/// rewriting the board.
+fn ledger_load_failure(issue: &str, board: &Path) -> Option<String> {
+    present_ledger_issue_path(board, issue)?;
+    let project = issue_spot::project_of(issue)?;
+    match vissue_core::ledger::load(project, board) {
+        Ok(_) => None,
+        Err(err) => Some(ledger_error_line(&err)),
+    }
+}
+
+/// The same line [`unstamp_fault_line`] prints for a vissue error.
+fn ledger_error_line(err: &vissue_core::Error) -> String {
+    match err {
+        vissue_core::Error::Other(inner) => vissue_core::error::chain_line(inner),
+        other => other.to_string(),
+    }
+}
+
+/// The stays line for a project file whose read or parse blocks the hand-back.
+///
+/// A ledger issue file whose fold stops names the claim it still has.
+/// An unreadable file, a directory, a fifo, and a fold that leaves nobody
+/// keep the caller. The fifo stays closed.
+fn unreadable_board_stays(issue: &str, holder: &str) -> Option<String> {
+    let caller = holder.trim();
+    match ledger_board_stay(issue, caller) {
+        LedgerBoardStay::Line(line) => return Some(line),
+        LedgerBoardStay::Quiet => return None,
+        LedgerBoardStay::Pass => {}
+    }
+    let err = unreadable_board_error(issue)?;
+    let name = ledger_holder_at_stopped_fold(issue).unwrap_or_else(|| caller.to_string());
+    Some(format!(
+        "tracker: {issue} stays claimed by {name} ({err})\n"
+    ))
+}
+
+/// What a ledger board contributes before the general read.
+enum LedgerBoardStay {
+    /// Not a case this check owns. The general read runs.
+    Pass,
+    /// The board parsed, or the project load succeeded. Finish continues.
+    Quiet,
+    /// The stays line, already formatted.
+    Line(String),
+}
+
+/// A ledger board `IssueDoc::parse` rejects is one [`project_load`].
+///
+/// A fifo in the issue directory is refused here and stays closed.
+/// A board that parses, and a load that succeeds, are [`LedgerBoardStay::Quiet`].
+/// A board that cannot be read is [`LedgerBoardStay::Pass`].
+fn ledger_board_stay(issue: &str, caller: &str) -> LedgerBoardStay {
+    let Some(board) = project_board_path(issue) else {
+        return LedgerBoardStay::Pass;
+    };
+    if !vissue_core::ledger::is_ledger(&board) {
+        return LedgerBoardStay::Pass;
+    }
+    if let Some(err) = unreadable_ledger_dir(&board) {
+        return LedgerBoardStay::Line(format!(
+            "tracker: {issue} stays claimed by {caller} ({err})\n"
+        ));
+    }
+    let Ok(text) = read_plain_file(&board) else {
+        return LedgerBoardStay::Pass;
+    };
+    if board_parse_error(issue, &board, &text).is_none() {
+        return LedgerBoardStay::Quiet;
+    }
+    match project_load(issue) {
+        Some(ProjectLoad::Ready) | None => LedgerBoardStay::Quiet,
+        Some(ProjectLoad::Failed { err, this_file }) => {
+            let name = match this_file {
+                Some(StoppedFold::Named(who)) => who,
+                _ => caller.to_string(),
+            };
+            LedgerBoardStay::Line(format!(
+                "tracker: {issue} stays claimed by {name} ({err})\n"
+            ))
+        }
+    }
+}
+
+/// `Some` when `issue`'s ledger file is present and a read of it fails.
+///
+/// A board with no ledger mark is `None`. A missing file is `None`.
+/// Every other read error is the same refusal as [`unreadable_board_error`].
+/// Mode `000` is one refusal. A directory at the issue path is another.
+/// The project file is [`project_board_path`], so a case-different
+/// directory and a nested project file take the same refusal.
+/// `find` can still answer from the board copy after this read fails, and
+/// the parse error was then dropped once the claim graph had moved.
+fn unreadable_ledger_issue_error(issue: &str) -> Option<String> {
+    let board = project_board_path(issue)?;
+    unreadable_ledger_file(&board, issue)
+}
+
+/// `Some` when `board` is a ledger and `issue`'s file is present but a
+/// read of that file fails.
+fn unreadable_ledger_file(board: &Path, issue: &str) -> Option<String> {
+    if !vissue_core::ledger::is_ledger(board) {
+        return None;
+    }
+    let path = present_ledger_issue_path(board, issue)?;
+    match read_plain_file(&path) {
+        Ok(_) => None,
+        Err(err) => open_failure_on_present_file(err, &path),
+    }
+}
+
+/// The ledger issue path when a directory entry is there.
+///
+/// [`ledger_issue_file`] asks `is_file`, so a directory at that path stays
+/// out of that lookup. A present entry whose read fails is still the file
+/// the folded claim lives in.
+fn present_ledger_issue_path(board: &Path, issue: &str) -> Option<PathBuf> {
+    let dir = board.parent()?.join("issues");
+    let written = dir.join(vissue_ledger_file_name(issue));
+    if std::fs::symlink_metadata(&written).is_ok() {
+        return Some(written);
+    }
+    let plain = dir.join(ledger_file_name(issue));
+    if plain != written && std::fs::symlink_metadata(&plain).is_ok() {
+        return Some(plain);
+    }
+    None
+}
+
+/// `Some` when `issue`'s ledger snapshot fails `IssueDoc::parse`.
+///
+/// The snapshot is the text before the ledger log, the same cut
+/// `ledger::load` parses. A file that folds is `None`, including one whose
+/// log has already released the claim.
+fn unparsed_ledger_issue_error(issue: &str) -> Option<String> {
+    let board = project_board_path(issue)?;
+    unparsed_ledger_file(&board, issue)
+}
+
+/// `Some` when `board` is a ledger and `issue`'s file does not parse.
+fn unparsed_ledger_file(board: &Path, issue: &str) -> Option<String> {
+    if !vissue_core::ledger::is_ledger(board) {
+        return None;
+    }
+    let path = present_ledger_issue_path(board, issue)?;
+    let text = read_plain_file(&path).ok()?;
+    let snapshot = match text.split_once("\n#+VISSUE_LEDGER_LOG:\n") {
+        Some((left, _)) => left,
+        None => text.as_str(),
+    };
+    match vissue_core::IssueDoc::parse("ledger", board.to_path_buf(), snapshot) {
+        Ok(_) => None,
+        Err(err) => Some(err.to_string()),
+    }
+}
+
+/// `true` when `issue`'s ledger file is present and `ledger::load` fails.
+///
+/// [`unparsed_ledger_issue_error`] covers the snapshot parse. A snapshot
+/// can parse while the fold still fails: the file has no heading, or a
+/// later record fails to apply. On a TODO board with nobody on it, finish
+/// would print the unclaimed line and leave the holder off it.
+/// A missing file is `false`: there is no fold to keep. A fifo is `true`
+/// without being opened, the same refusal as [`unreadable_ledger_dir`].
+fn ledger_issue_does_not_fold(issue: &str) -> bool {
+    let Some(board) = project_board_path(issue) else {
+        return false;
+    };
+    if !vissue_core::ledger::is_ledger(&board) {
+        return false;
+    }
+    if unreadable_ledger_dir(&board).is_some() {
+        return true;
+    }
+    if present_ledger_issue_path(&board, issue).is_none() {
+        return false;
+    }
+    let Some(project) = issue_spot::project_of(issue) else {
+        return false;
+    };
+    vissue_core::ledger::load(project, &board).is_err()
+}
+
+/// How far one issue file folds.
+enum FileFold {
+    /// The snapshot and the records apply.
+    /// [`vissue_core::ledger::load`] does not stop here.
+    Applied,
+    /// The fold stops in this file. The string is the claim that remains.
+    Stopped(Option<String>),
+}
+
+/// The holder a stopped ledger fold still names.
+///
+/// `None` when the project is not a ledger, the file cannot be read, a
+/// fifo would have to be opened, the fold leaves nobody, or this file
+/// folds. A readable file that folds keeps the finish path it has now.
+/// `ledger::load` is the reader that says the project fold stopped. The
+/// claim at that stop is read from this file only, and only after that
+/// load has failed. A sibling that folds is left alone. The load runs
+/// once for the error and the claim.
+fn ledger_holder_at_stopped_fold(issue: &str) -> Option<String> {
+    match project_load(issue)? {
+        ProjectLoad::Failed {
+            this_file: Some(StoppedFold::Named(who)),
+            ..
+        } => Some(who),
+        _ => None,
+    }
+}
+
+/// A ledger file whose fold stops, and the claim that file still has.
+enum StoppedFold {
+    /// The fold stopped and left a holder.
+    Named(String),
+    /// The fold stopped and left nobody. The stays line keeps the caller.
+    Nobody,
+}
+
+/// One `ledger::load` of this issue's project.
+enum ProjectLoad {
+    /// The project folded. Finish keeps the path it has now.
+    Ready,
+    /// The load failed. `this_file` is set when this issue file is where
+    /// it stopped. A sibling that stops, while this file folds, leaves
+    /// `this_file` empty.
+    Failed {
+        /// The line `ledger::load` returned.
+        err: String,
+        /// The claim at the stop in this file.
+        this_file: Option<StoppedFold>,
+    },
+}
+
+/// Read the project fold once.
+///
+/// `None` when the project is not a ledger, this file is missing, the
+/// file cannot be read, or a fifo would have to be opened. `ledger::load`
+/// opens every issue file, so a fifo in the directory stays closed and
+/// the caller keeps the stays line. The claim is read from this file
+/// only after that one load has failed.
+fn project_load(issue: &str) -> Option<ProjectLoad> {
+    let board = project_board_path(issue)?;
+    if !vissue_core::ledger::is_ledger(&board) {
+        return None;
+    }
+    let path = present_ledger_issue_path(&board, issue)?;
+    if waits_to_read(&path) {
+        return None;
+    }
+    if unreadable_ledger_dir(&board).is_some() {
+        return None;
+    }
+    let project = issue_spot::project_of(issue)?;
+    let err = match vissue_core::ledger::load(project, &board) {
+        Ok(_) => return Some(ProjectLoad::Ready),
+        Err(err) => ledger_error_line(&err),
+    };
+    let this_file = read_plain_file(&path)
+        .ok()
+        .and_then(|text| match file_fold(&board, &text) {
+            FileFold::Applied => None,
+            FileFold::Stopped(Some(who)) if !who.trim().is_empty() => Some(StoppedFold::Named(who)),
+            FileFold::Stopped(_) => Some(StoppedFold::Nobody),
+        });
+    Some(ProjectLoad::Failed { err, this_file })
+}
+
+/// The stays line when this issue file is where the ledger fold stops.
+///
+/// The error text is the one `ledger::load` returns, from the same load
+/// that read the claim. A fold that leaves nobody keeps the caller. A
+/// file that folds returns nothing, so finish keeps the path it has now.
+fn stopped_ledger_fold_stays(issue: &str, holder: &str) -> Option<String> {
+    let ProjectLoad::Failed { err, this_file } = project_load(issue)? else {
+        return None;
+    };
+    let name = match this_file? {
+        StoppedFold::Named(who) => who,
+        StoppedFold::Nobody => holder.trim().to_string(),
+    };
+    Some(format!("tracker: {issue} stays claimed by {name} ({err})"))
+}
+
+/// Where this issue file stops, using the same cuts as `ledger::load`.
+///
+/// A snapshot `IssueDoc::parse` rejects never reaches the log, so the raw
+/// `:CLAIMED_BY:` line is the holder. A file with no heading still has
+/// the log's claim records. A record `ledger::load` rejects stops the
+/// walk, and the claim from earlier records stays. A truncated record
+/// ends the log the same way the load does, as success.
+fn file_fold(board: &Path, text: &str) -> FileFold {
+    let marker = "\n#+VISSUE_LEDGER_LOG:\n";
+    let (snapshot, log) = match text.split_once(marker) {
+        Some((left, log)) => (left, log),
+        None => (text, ""),
+    };
+    match vissue_core::IssueDoc::parse("ledger", board.to_path_buf(), snapshot) {
+        Err(_) => FileFold::Stopped(raw_claimed_by(snapshot)),
+        Ok(doc) => {
+            // `ledger::load` passes this preamble into a `replace` record.
+            let preamble = doc.preamble.clone();
+            let Some(heading) = doc.headings.first() else {
+                return FileFold::Stopped(walk_records(None, log, &preamble).claim);
+            };
+            let start = heading.claimed_by().map(str::to_string);
+            let walked = walk_records(start, log, &preamble);
+            if walked.errored {
+                FileFold::Stopped(walked.claim)
+            } else {
+                FileFold::Applied
+            }
+        }
+    }
+}
+
+/// The claim after records that apply, and whether one record stopped the fold.
+struct RecordWalk {
+    claim: Option<String>,
+    errored: bool,
+}
+
+/// Fold `prop`, `prop-del`, and `replace` until `ledger::load` would stop.
+///
+/// A `prop` with no newline, and a `replace` whose heading does not parse,
+/// are errors. A header the load cannot size ends the log as success.
+/// A line that is not a record stays out of the claim. A closed
+/// `:LOGBOOK:` drawer is one span, and the walk continues after it.
+fn walk_records(start: Option<String>, log: &str, preamble: &str) -> RecordWalk {
+    let bytes = log.as_bytes();
+    let mut index = 0usize;
+    let mut claim = start;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index] == b'\n' || bytes[index] == b'\r') {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        if !bytes[index..].starts_with(b"%% ") {
+            if let Some(next) = closed_logbook_end(bytes, index) {
+                index = next;
+                continue;
+            }
+            index = skip_one_log_line(bytes, index);
+            continue;
+        }
+        let Some(relative) = bytes[index..].iter().position(|byte| *byte == b'\n') else {
+            break;
+        };
+        let header_end = index + relative;
+        let Ok(header) = std::str::from_utf8(&bytes[index..header_end]) else {
+            return RecordWalk {
+                claim,
+                errored: true,
+            };
+        };
+        if header.len() < 3 {
+            break;
+        }
+        let mut parts = header[3..].split_whitespace();
+        let Some(op) = parts.next() else {
+            break;
+        };
+        let Some(len) = parts.next().and_then(|raw| raw.parse::<usize>().ok()) else {
+            break;
+        };
+        let payload_start = header_end + 1;
+        let payload_end = payload_start.saturating_add(len);
+        if payload_end > bytes.len() {
+            break;
+        }
+        let Ok(payload) = std::str::from_utf8(&bytes[payload_start..payload_end]) else {
+            return RecordWalk {
+                claim,
+                errored: true,
+            };
+        };
+        if op == "prop" && !payload.contains('\n') {
+            return RecordWalk {
+                claim,
+                errored: true,
+            };
+        }
+        if op == "replace" {
+            match replaced_heading_claim(preamble, payload) {
+                Some(next) => claim = next,
+                None => {
+                    return RecordWalk {
+                        claim,
+                        errored: true,
+                    }
+                }
+            }
+        } else if op == "prop" {
+            if let Some((key, value)) = payload.split_once('\n') {
+                if key == "CLAIMED_BY" {
+                    // `props::get` keeps the stored text when it is not blank.
+                    claim = (!value.trim().is_empty()).then(|| value.to_string());
+                }
+            }
+        } else if op == "prop-del" && payload == "CLAIMED_BY" {
+            claim = None;
+        }
+        index = payload_end;
+        if index < bytes.len() && bytes[index] == b'\n' {
+            index += 1;
+        }
+    }
+    RecordWalk {
+        claim,
+        errored: false,
+    }
+}
+
+/// The index just after a closed `:LOGBOOK:` drawer, when `index` opens one.
+///
+/// An opening that never meets `:END:` is not a drawer. The caller skips
+/// that one line, so a stray `:LOGBOOK:` does not swallow later records.
+fn closed_logbook_end(bytes: &[u8], index: usize) -> Option<usize> {
+    let rest = std::str::from_utf8(&bytes[index..]).ok()?;
+    let mut lines = rest.split_inclusive('\n');
+    let opening = lines.next()?;
+    if !opening.trim().eq_ignore_ascii_case(":LOGBOOK:") {
+        return None;
+    }
+    let mut consumed = opening.len();
+    for line in lines {
+        consumed += line.len();
+        if line.trim().eq_ignore_ascii_case(":END:") {
+            return Some(index + consumed);
+        }
+    }
+    None
+}
+
+fn skip_one_log_line(bytes: &[u8], index: usize) -> usize {
+    match bytes[index..].iter().position(|byte| *byte == b'\n') {
+        Some(relative) => index + relative + 1,
+        None => bytes.len(),
+    }
+}
+
+/// The claim a `replace` record leaves, when the heading parses.
+///
+/// `None` means the heading did not parse, so the fold stops and the
+/// earlier claim stays. `Some(None)` means the new heading names nobody.
+fn replaced_heading_claim(preamble: &str, payload: &str) -> Option<Option<String>> {
+    let text = format!("{}\n{payload}", preamble.trim_end());
+    let doc = vissue_core::IssueDoc::parse("ledger", PathBuf::new(), &text).ok()?;
+    let heading = doc.headings.into_iter().next()?;
+    Some(heading.claimed_by().map(str::to_string))
+}
+
+/// `Some` for a read error on a path that is present.
+///
+/// `NotFound` on a path with no directory entry is a missing file. A link
+/// whose target is absent is present as a path and still fails to open, so
+/// that `NotFound` is the same refusal as any other read error.
+fn open_failure_on_present_file(err: std::io::Error, board: &Path) -> Option<String> {
+    if err.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(board).is_err() {
+        return None;
+    }
+    Some(err.to_string())
+}
+
+/// `Some` when `text` fails the parse `find` runs on a project file.
+fn board_parse_error(issue: &str, board: &Path, text: &str) -> Option<String> {
+    let project = issue_spot::project_of(issue)?;
+    match vissue_core::IssueDoc::parse(project, board.to_path_buf(), text) {
+        Ok(_) => None,
+        Err(err) => Some(err.to_string()),
+    }
+}
+
+/// A stays line from a drawer write or read that failed, not another seat.
+///
+/// The other seat's line is `stays claimed by WHO, not HOLDER`. A failed
+/// write names the claim the file still shows and the error in
+/// parentheses. That claim can be another seat's released snapshot.
+pub(crate) fn drawer_write_failed(text: &str) -> bool {
+    text.lines().any(|line| {
+        let Some((_, rest)) = line.split_once(" stays claimed by ") else {
+            return false;
+        };
+        rest.contains('(') && !rest.contains(", not ")
+    })
+}
+
+/// The project file `issue` names, including a case-different directory
+/// and a nested file past the exact path.
+fn project_board_path(issue: &str) -> Option<std::path::PathBuf> {
+    let project = issue_spot::project_of(issue)?;
+    let layout = vissue_core::Layout::resolve(None, None).ok()?;
+    let exact = layout.project_issues_path(project);
+    if std::fs::symlink_metadata(&exact).is_ok() {
+        return Some(exact);
+    }
+    let lower = project.to_lowercase();
+    // `list_projects` opens a nested project file to read its stamp, and
+    // that open waits on a fifo. [`issue_spot::listed_projects`] stats a
+    // fifo, a socket, or a device and leaves it closed.
+    if let Some(found) = issue_spot::listed_projects(&layout)
+        .into_iter()
+        .find(|name| name.to_lowercase() == lower)
+    {
+        return Some(layout.project_issues_path(&found));
+    }
+    nested_project_board(&layout, project)
+}
+
+/// A nested `prefix/<parent>/<project>/issues.org` that is present.
+///
+/// `find` lists that file only when it can be read and parsed. A file
+/// that is present and fails its read is still the project file, so the
+/// claim graph stays while the heading stays claimed. The directory name
+/// matches ignoring case, the same way a top-level project does, so
+/// `Brio` is the project file of `brio`. A project name that already
+/// contains a slash matches both directory names. A readable file of that
+/// shape is a project only when it carries the `#+VISSUE:` stamp. An
+/// unreadable file is returned before a later readable directory with the
+/// same name.
+fn nested_project_board(layout: &vissue_core::Layout, project: &str) -> Option<std::path::PathBuf> {
+    if project.is_empty() || project.starts_with('.') {
+        return None;
+    }
+    let (want_parent, want_sub) = match project.split_once('/') {
+        Some((parent, sub)) => {
+            if parent.is_empty()
+                || sub.is_empty()
+                || sub.contains('/')
+                || parent.starts_with('.')
+                || sub.starts_with('.')
+            {
+                return None;
+            }
+            (Some(parent.to_lowercase()), sub.to_lowercase())
+        }
+        None => (None, project.to_lowercase()),
+    };
+    let dir = layout.projects_dir();
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut parents: Vec<std::path::PathBuf> =
+        entries.flatten().map(|entry| entry.path()).collect();
+    parents.sort();
+    let mut readable = None;
+    for path in parents {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !path.is_dir() || name.starts_with('.') {
+            continue;
+        }
+        if want_parent
+            .as_ref()
+            .is_some_and(|want| name.to_lowercase() != *want)
+        {
+            continue;
+        }
+        let Ok(inner) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        let mut subs: Vec<std::path::PathBuf> = inner.flatten().map(|entry| entry.path()).collect();
+        subs.sort();
+        for sub in subs {
+            let Some(sub_name) = sub.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !sub.is_dir() || sub_name.starts_with('.') || sub_name.to_lowercase() != want_sub {
+                continue;
+            }
+            let file = sub.join("issues.org");
+            if std::fs::symlink_metadata(&file).is_err() {
+                continue;
+            }
+            match read_plain_file(&file) {
+                Err(_) => return Some(file),
+                Ok(text) => {
+                    if want_parent.is_some() && !nested_tracker_stamp(&text) {
+                        continue;
+                    }
+                    if readable.is_none() {
+                        readable = Some(file);
+                    }
+                }
+            }
+        }
+    }
+    readable
+}
+
+/// Whether `text` carries the `#+VISSUE:` stamp in its header.
+fn nested_tracker_stamp(text: &str) -> bool {
+    text.lines()
+        .take(40)
+        .any(|line| line.trim_start().starts_with("#+VISSUE:"))
+}
+
+/// Put a released claim-graph node back with `actor`.
+///
+/// A drawer write that fails after `claimdag release` leaves both copies
+/// claimed. Claiming the node again is what makes the graph agree.
+/// `Ok(true)` means the claim command stored `actor`.
+/// `Ok(false)` means `id` or `actor` was empty, so no claim was sent.
+pub(crate) fn restore_graph_claim(id: &str, actor: &str) -> Result<bool> {
+    if id.is_empty() || actor.is_empty() {
+        return Ok(false);
+    }
+    run_captured("claimdag", &["claim", id, "--assignee", actor])?;
+    Ok(true)
+}
+
+/// [`with_unstamp_for`], then the graph claim back when the drawer write failed.
+///
+/// `restored` is true only when `claimdag claim` ran and stored the actor.
+/// An empty id or actor sends no claim, so the flag stays false.
+/// A failed claim stays false too, and the text says the claim graph was
+/// not put back.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the unstamp arguments plus the graph id and actor a failed write claims again"
+)]
+fn unstamp_after_release(
+    said: String,
+    node: &str,
+    id: &str,
+    actor: &str,
+    holder: &str,
+    current: &str,
+    reopen: bool,
+    emit_takeover: bool,
+) -> DrawerHandBack {
+    let mut text = with_unstamp_for(said, node, id, holder, current, reopen, emit_takeover);
+    if !drawer_write_failed(&text) {
+        return DrawerHandBack {
+            text,
+            restored: false,
+        };
+    }
+    match restore_graph_claim(id, actor) {
+        Ok(true) => DrawerHandBack {
+            text,
+            restored: true,
+        },
+        Ok(false) => DrawerHandBack {
+            text,
+            restored: false,
+        },
+        Err(err) => {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "tracker: the claim graph was not put back ({err:#})\n"
+            ));
+            DrawerHandBack {
+                text,
+                restored: false,
+            }
+        }
+    }
 }
 
 /// What the claim graph said, then the tracker's line when the node is an
@@ -51711,6 +54169,13 @@ pub fn ticket_refusal(id: &str) -> Option<String> {
     if sealed_dir_for(id).is_some() {
         return None;
     }
+    // A project file that is present and cannot be read is a stays line in
+    // release and finish. Calling the id missing here exits before that
+    // line, and the holder goes unnamed. A fifo is not opened: the path
+    // check stats it.
+    if unreadable_board_error(id).is_some() {
+        return None;
+    }
     let layout = vissue_core::Layout::resolve(None, None).ok()?;
     let layouts = vissue_core::Router::load(layout.clone())
         .map(|router| {
@@ -51724,12 +54189,21 @@ pub fn ticket_refusal(id: &str) -> Option<String> {
     let mut exact = Vec::new();
     let mut prefixes = Vec::new();
     let mut saw_file = false;
+    let mut waiting_ledger = false;
     for layout in &layouts {
-        let Ok(projects) = vissue_core::store::list_projects(layout) else {
-            continue;
-        };
+        let projects = issue_spot::listed_projects(layout);
         for project in projects {
             let path = layout.project_issues_path(&project);
+            // A fifo at this path waits for a writer. Skip it.
+            if waits_to_read(&path) {
+                continue;
+            }
+            // A ledger folds its issue files, and `parse_file` reads each
+            // one. A fifo there waits the same way. Release names the holder.
+            if vissue_core::ledger::is_ledger(&path) && unreadable_ledger_dir(&path).is_some() {
+                waiting_ledger = true;
+                continue;
+            }
             let Ok(doc) = vissue_core::IssueDoc::parse_file(&project, &path) else {
                 continue;
             };
@@ -51747,6 +54221,7 @@ pub fn ticket_refusal(id: &str) -> Option<String> {
         }
     }
     match exact.len() {
+        0 if waiting_ledger => return None,
         0 => {}
         1 => return None,
         _ => {
@@ -51810,11 +54285,13 @@ pub fn ticket_refusal(id: &str) -> Option<String> {
 fn all_issue_ids(layouts: &[vissue_core::Layout]) -> Vec<String> {
     let mut ids = Vec::new();
     for layout in layouts {
-        let Ok(projects) = vissue_core::store::list_projects(layout) else {
-            continue;
-        };
+        let projects = issue_spot::listed_projects(layout);
         for project in projects {
             let path = layout.project_issues_path(&project);
+            // A fifo at this path waits for a writer. Skip it.
+            if waits_to_read(&path) {
+                continue;
+            }
             let Ok(doc) = vissue_core::IssueDoc::parse_file(&project, &path) else {
                 continue;
             };
@@ -57950,9 +60427,87 @@ fn unclaimed_open_line(issue: &str) -> Result<Option<String>> {
     if claimed.is_some() || any_live_hold_on_ticket(issue) || graph_claimed(issue)? {
         return Ok(None);
     }
+    // The board heading can already be unclaimed while the per-issue drawer
+    // still names a seat. That copy is a sitting, so finish hands it back
+    // instead of stopping here.
+    if per_issue_drawer_still_claimed(issue) {
+        return Ok(None);
+    }
     Ok(Some(format!(
         "{issue} is not claimed and stays TODO, so run `ljos sitting {issue}`."
     )))
+}
+
+/// Whether `issue`'s per-issue file still has a drawer or log claim.
+///
+/// A readable ledger file that folds returns false. The folded card
+/// carries the live claim. After the log releases it, the snapshot still
+/// names the seat from the split, and finish keeps the unclaimed line.
+/// A ledger file that does not fold returns true.
+/// A snapshot that parses while `ledger::load` fails returns true too.
+/// A per-issue file that is there and cannot be read returns true.
+/// A non-ledger snapshot that does not parse and still holds
+/// `:CLAIMED_BY:` returns true. A stray heading hides that claim, so the
+/// unclaimed line stays out. The board can already be TODO with nobody
+/// on it, and that file is still the sitting, so finish keeps the stays
+/// line. An issues directory that cannot be searched is the same sitting:
+/// `is_file` never reaches the read.
+fn per_issue_drawer_still_claimed(issue: &str) -> bool {
+    if unsearchable_issues_error(issue).is_some() {
+        return true;
+    }
+    // The same refusal as [`unreadable_ledger_issue_error`], including a
+    // case-different directory and a nested project file. A file that
+    // folds is `None` and keeps the folded card. A file that is present
+    // and does not parse is still the sitting.
+    // A snapshot that parses while `ledger::load` fails is the same
+    // sitting: finish would otherwise print the unclaimed line.
+    if unreadable_ledger_issue_error(issue).is_some()
+        || unparsed_ledger_issue_error(issue).is_some()
+        || ledger_issue_does_not_fold(issue)
+    {
+        return true;
+    }
+    let Some(spot) = issue_spot::find(issue) else {
+        return false;
+    };
+    let board = spot.layout.project_issues_path(&spot.rec().project);
+    if vissue_core::ledger::is_ledger(&board) {
+        // A read or a parse that fails leaves the sitting on the issue
+        // file. A file that folds leaves the unclaimed line to that card.
+        return unreadable_ledger_file(&board, issue).is_some()
+            || unparsed_ledger_file(&board, issue).is_some();
+    }
+    if issues_dir_denied(&board).is_some() {
+        return true;
+    }
+    let Some(file) = ledger_issue_file(&board, issue) else {
+        return false;
+    };
+    if file == board {
+        return false;
+    }
+    // An unreadable file is not proof the drawer is empty. A TODO board
+    // that names nobody would otherwise say the ticket is not claimed.
+    let Ok(text) = read_plain_file(&file) else {
+        return true;
+    };
+    if ledger_log_holds_claim(&text) {
+        return true;
+    }
+    let snapshot = match text.split_once("#+VISSUE_LEDGER_LOG:") {
+        Some((left, _)) => left,
+        None => text.as_str(),
+    };
+    let Ok(doc) = vissue_core::IssueDoc::parse(&spot.rec().project, file, snapshot) else {
+        // An unparsed snapshot is not an empty drawer when the claim
+        // property is still in the text. The stray heading is what
+        // makes the parse fail.
+        return snapshot.contains(":CLAIMED_BY:");
+    };
+    doc.headings
+        .iter()
+        .any(|heading| heading.id == issue && heading.claimed_by().is_some())
 }
 
 /// Cited `:DEEDS:` accessions on a ticket card.
@@ -58488,6 +61043,12 @@ pub fn finish(
     width: Width,
 ) -> Result<String> {
     let _retry = pack_link::CallRetryBudget::enter();
+    // The project file is read before the claim graph. A fifo would wait
+    // for a writer, and a file whose read fails used to be reported as
+    // the store being unwritable, without the holder's name.
+    if let Some(line) = unreadable_board_stays(issue, assignee) {
+        return Ok(line);
+    }
     // A recorded signoff step stays open until its workflow checks pass.
     // Any other checklist heading is ticked first.
     let signoff_first = workflow_skel::recorded_signoff_step(issue);
@@ -58662,6 +61223,22 @@ pub fn finish(
             bail!("{line}");
         }
     }
+    // A finished node of another seat is named here, after the status
+    // check, the pending-claim retry, and the unclaimed line, and before
+    // a lesson is filed. A checklist item has already returned. A closing
+    // finish still runs `complete`. `finished_other_seat_line` reports a
+    // different generation when the node is finished. A live node does
+    // not get that report from this call. The check below, after the
+    // lesson, is the one that reports a live node's generation. A get
+    // that fails falls through. The release path names the other seat
+    // once it has seen a finished node. The id is [`work_id`], so
+    // [`node_for`] stays off this path, and a stalled graph stops at the
+    // finish graph wait.
+    if !closing {
+        if let Some(line) = finished_other_seat_line(issue, assignee, gen)? {
+            bail!("{line}");
+        }
+    }
     // The lesson is filed before the node is released or completed. A
     // complete that refused used to return first and the lesson never
     // reached the pack `ljos memories list` reads. The refusal says
@@ -58717,7 +61294,7 @@ pub fn finish(
                     }
                 }
             }
-            release(issue, assignee)
+            release_node(issue, assignee, true)
         };
         drop(bound);
         ended
@@ -58958,7 +61535,11 @@ pub fn finish(
     // persist follow-up runs on `tracker_push_slice`. The leftover push
     // below runs on that slice on the CLI and on MCP. Abort has its own
     // allowance.
-    out.push_str(&persist_tracker_with(issue, "finished", &deed_paths));
+    // A claim that stays is not a finished sitting, so it gets no
+    // `Finished by` line and no finish commit.
+    if handed_back || closing {
+        out.push_str(&persist_tracker_with(issue, "finished", &deed_paths));
+    }
     {
         let _push_deadline =
             tracker_push::PushDeadline::arm(std::time::Instant::now() + tracker_push_slice());
@@ -66485,10 +69066,12 @@ pub fn persist_tracker(issue: &str, verb: &str) -> String {
 /// commit. Empty `also` commits the issue file alone.
 fn persist_tracker_with(issue: &str, verb: &str, also: &[String]) -> String {
     let mode = sidecar_log::effective_tracker_git_mode();
+    let mut extra = also.to_vec();
+    extra.extend(take_handed_drawers(issue));
     if matches!(mode.as_str(), "off" | "0" | "false") {
         return "tracker git: off (LJOS_TRACKER_GIT)\n".into();
     }
-    if also.is_empty() {
+    if extra.is_empty() {
         let mut held = TRACKER_BATCH
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -66504,7 +69087,74 @@ fn persist_tracker_with(issue: &str, verb: &str, also: &[String]) -> String {
         Ok(path) => path,
         Err(e) => return format!("tracker git: could not find {issue}: {e}\n"),
     };
-    persist_tracker_paths(&path, issue, verb, also)
+    persist_tracker_paths(&path, issue, verb, &extra)
+}
+
+/// A per-issue file handed back beside the board, to commit with that issue.
+struct HandedDrawer {
+    issue: String,
+    rel: String,
+}
+
+std::thread_local! {
+    static HANDED_DRAWERS: std::cell::RefCell<Vec<HandedDrawer>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Remember `file` for the next tracker commit of `issue`.
+///
+/// The path is relative to the checkout that holds it. A file outside a
+/// checkout is not remembered: there is no commit to put it in.
+fn note_handed_drawer(issue: &str, file: &Path) {
+    let Some(rel) = repo_rel(file) else {
+        return;
+    };
+    HANDED_DRAWERS.with(|slot| {
+        let mut notes = slot.borrow_mut();
+        if notes
+            .iter()
+            .any(|note| note.issue == issue && note.rel == rel)
+        {
+            return;
+        }
+        notes.push(HandedDrawer {
+            issue: issue.to_string(),
+            rel,
+        });
+    });
+}
+
+/// The handed-back files for `issue`, and no others.
+fn take_handed_drawers(issue: &str) -> Vec<String> {
+    HANDED_DRAWERS.with(|slot| {
+        let mut notes = slot.borrow_mut();
+        let mut kept = Vec::new();
+        let mut taken = Vec::new();
+        for note in notes.drain(..) {
+            if note.issue == issue {
+                taken.push(note.rel);
+            } else {
+                kept.push(note);
+            }
+        }
+        *notes = kept;
+        taken
+    })
+}
+
+/// `file` relative to the checkout that contains it.
+fn repo_rel(file: &Path) -> Option<String> {
+    let mut dir = file.parent()?.to_path_buf();
+    loop {
+        if dir.join(".git").exists() {
+            let rel = file.strip_prefix(&dir).ok()?;
+            let text = rel.to_str()?.to_string();
+            return (!text.is_empty()).then_some(text);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
 }
 
 /// Best-effort lookup of the file or `.sealed` directory holding `issue`.
@@ -76518,6 +79168,18 @@ pub(crate) use tests::{serve_sync_pack, SyncPack};
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_write_that_names_another_seat_is_still_a_failed_write() {
+        let _env_read = crate::test_env_read_lock();
+        let issue = "proj-1";
+        let ours = format!("tracker: {issue} stays claimed by saddle@newtag (denied)");
+        let snapshot = format!("tracker: {issue} stays claimed by inky@main (denied)");
+        let other = format!("tracker: {issue} stays claimed by inky@main, not saddle@newtag");
+        assert!(super::drawer_write_failed(&ours));
+        assert!(super::drawer_write_failed(&snapshot));
+        assert!(!super::drawer_write_failed(&other));
+    }
+
     #[test]
     fn a_vote_request_refuses_the_combinations_the_cli_refuses() {
         let _env_read = crate::test_env_read_lock();
@@ -123249,6 +125911,304 @@ lesson, due yesterday, seat ada
         );
     }
 
+    /// The graph names this seat's older tag and the tracker names another seat.
+    /// The matched hold, the playbook, and the pending receipt go.
+    /// A further gone tag of this seat stays, and the graph stays released.
+    #[test]
+    fn gone_hold_drops_the_matched_records_when_another_seat_stays() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("holder");
+        let log = dir.path().join("calls");
+        let issue = "demo-ai7h";
+        install_pair(
+            &bin,
+            &graph_release_script(&state, &log),
+            &show_vissue(issue, "STARTED", "other-seat"),
+        );
+        seat_env(dir.path(), "disk-saver");
+        write_software_issues(dir.path(), STARTED_BY_OTHER_SEAT);
+        let mid = "disk-saver@midtag01";
+        let mid_actor = work_id(&occupancy_scope(mid, issue));
+        let mid_hold = hold_record_path(&mid_actor);
+        write_text(&state, &mid_actor);
+        write_tagged_hold(&mid_hold, mid, "disk-saver", 999999999, "gone", issue);
+        let old = "disk-saver@qi054obior";
+        let stale = hold_record_path(&work_id(&occupancy_scope(old, issue)));
+        write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+        let (playbook, pending) = plant_release_records(issue);
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(
+            std::fs::read_to_string(&state).unwrap().trim().is_empty(),
+            "matched-records graph: {said}"
+        );
+        assert!(!mid_hold.exists(), "matched-records hold: {said}");
+        assert!(stale.exists(), "matched-records further hold: {said}");
+        assert_records_dropped(&playbook, &pending, "matched-records", &said);
+        assert!(
+            said.contains("under disk-saver@midtag01"),
+            "matched-records line: {said}"
+        );
+        assert!(
+            !said.contains("disk-saver@qi054obior"),
+            "matched-records further line: {said}"
+        );
+        assert!(
+            said.contains("stays claimed by other-seat"),
+            "matched-records tracker: {said}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !calls.lines().any(|line| line.starts_with("claim ")),
+            "matched-records restored the graph:\n{calls}"
+        );
+    }
+
+    /// The graph names the caller and the tracker names another seat.
+    /// The caller's hold, the playbook, and the pending receipt go.
+    /// A further gone tag stays, and the graph stays released.
+    #[test]
+    fn gone_hold_drops_the_caller_when_another_seat_stays() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("holder");
+        let log = dir.path().join("calls");
+        let issue = "demo-ai7h";
+        install_pair(
+            &bin,
+            &graph_release_script(&state, &log),
+            &show_vissue(issue, "STARTED", "other-seat"),
+        );
+        seat_env(dir.path(), "disk-saver");
+        write_software_issues(dir.path(), STARTED_BY_OTHER_SEAT);
+        let bare = work_id(&occupancy_scope("disk-saver", issue));
+        let caller = hold_record_path(&bare);
+        write_text(&state, &bare);
+        write_tagged_hold(
+            &caller,
+            "disk-saver",
+            "disk-saver",
+            999999999,
+            "gone",
+            issue,
+        );
+        let old = "disk-saver@qi054obior";
+        let stale = hold_record_path(&work_id(&occupancy_scope(old, issue)));
+        write_tagged_hold(&stale, old, "disk-saver", 999999999, "gone", issue);
+        let (playbook, pending) = plant_release_records(issue);
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        assert!(
+            std::fs::read_to_string(&state).unwrap().trim().is_empty(),
+            "caller-other-seat graph: {said}"
+        );
+        assert!(!caller.exists(), "caller-other-seat hold: {said}");
+        assert!(stale.exists(), "caller-other-seat further hold: {said}");
+        assert_records_dropped(&playbook, &pending, "caller-other-seat", &said);
+        assert!(
+            !said.contains("the caller's own hold"),
+            "caller-other-seat named the hold: {said}"
+        );
+        assert!(
+            !said.contains("disk-saver@qi054obior"),
+            "caller-other-seat further line: {said}"
+        );
+        assert!(
+            said.contains("stays claimed by other-seat"),
+            "caller-other-seat tracker: {said}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !calls.lines().any(|line| line.starts_with("claim ")),
+            "caller-other-seat restored the graph:\n{calls}"
+        );
+    }
+
+    /// The issues lock becomes a directory during release of an older tag.
+    /// The failed write puts that tag's graph claim back, so the hold, the
+    /// playbook, and the pending receipt stay.
+    #[test]
+    fn gone_hold_stays_when_a_failed_write_puts_the_graph_back() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let (_dir, said, state, mid_actor, hold, playbook, pending, log) =
+            release_older_tag_with_a_broken_lock(true);
+        assert_eq!(
+            std::fs::read_to_string(&state).unwrap(),
+            mid_actor,
+            "restored-write graph: {said}"
+        );
+        assert!(hold.exists(), "restored-write hold: {said}");
+        assert_records_kept(&playbook, &pending, &hold, "restored-write", &said);
+        assert!(
+            said.contains("stays claimed by disk-saver ("),
+            "restored-write tracker: {said}"
+        );
+        assert!(
+            said.contains("Is a directory"),
+            "restored-write lock: {said}"
+        );
+        assert!(
+            !said.contains("another conversation"),
+            "restored-write named a dropped hold: {said}"
+        );
+        assert!(
+            !said.contains("was not put back"),
+            "restored-write said the claim failed: {said}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let released = calls.find("release ").expect(&calls);
+        let restored = calls.find("claim ").expect(&calls);
+        assert!(restored > released, "{calls}");
+    }
+
+    /// The same lock break, and `claimdag claim` then fails.
+    /// The graph claim stays released, so the hold, the playbook, and the
+    /// pending receipt go. The answer says the claim graph was not put back.
+    #[test]
+    fn gone_hold_drops_when_the_graph_restore_fails() {
+        let _env_read = crate::test_env_read_lock();
+        let _g = env_guard();
+        let (_dir, said, state, _mid_actor, hold, playbook, pending, log) =
+            release_older_tag_with_a_broken_lock(false);
+        assert!(
+            std::fs::read_to_string(&state).unwrap().trim().is_empty(),
+            "failed-restore graph: {said}"
+        );
+        assert!(!hold.exists(), "failed-restore hold: {said}");
+        assert_records_dropped(&playbook, &pending, "failed-restore", &said);
+        assert!(
+            said.contains("under disk-saver@midtag01"),
+            "failed-restore line: {said}"
+        );
+        assert!(
+            said.contains("the claim graph was not put back"),
+            "failed-restore tracker: {said}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("claim "),
+            "failed-restore did not ask claimdag to claim:\n{calls}"
+        );
+    }
+
+    fn plant_release_records(issue: &str) -> (PathBuf, PathBuf) {
+        write_playbook_cache(issue, "company-panel").unwrap();
+        note_claim_pending(issue, "disk-saver", "kept");
+        let playbook = playbook_bind_path(issue);
+        let pending = claim_pending_path(issue).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&playbook).unwrap(),
+            "company-panel\n"
+        );
+        assert!(pending.is_file(), "pending receipt was not seeded");
+        (playbook, pending)
+    }
+
+    fn assert_records_dropped(playbook: &Path, pending: &Path, label: &str, said: &str) {
+        assert_eq!(
+            std::fs::read_to_string(playbook).unwrap(),
+            "\n",
+            "{label} playbook: {said}"
+        );
+        assert!(!pending.exists(), "{label} pending: {said}");
+    }
+
+    fn assert_records_kept(playbook: &Path, pending: &Path, hold: &Path, label: &str, said: &str) {
+        assert!(hold.is_file(), "{label} hold: {said}");
+        assert_eq!(
+            std::fs::read_to_string(playbook).unwrap(),
+            "company-panel\n",
+            "{label} playbook: {said}"
+        );
+        assert!(pending.is_file(), "{label} pending: {said}");
+    }
+
+    /// Release `disk-saver@midtag01` after the issues lock is replaced by a
+    /// directory. `claim_ok` is whether `claimdag claim` exits 0.
+    fn release_older_tag_with_a_broken_lock(
+        claim_ok: bool,
+    ) -> (
+        tempfile::TempDir,
+        String,
+        PathBuf,
+        String,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+    ) {
+        disarm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("holder");
+        let log = dir.path().join("calls");
+        let issue = "demo-ai7h";
+        let board = write_software_issues(dir.path(), STARTED_BY_DISK_SAVER);
+        let lock = board.with_extension("org.lock");
+        install_pair(
+            &bin,
+            &graph_breaks_the_lock(&state, &log, &lock, claim_ok),
+            &show_vissue(issue, "STARTED", "disk-saver@midtag01"),
+        );
+        seat_env(dir.path(), "disk-saver");
+        let mid = "disk-saver@midtag01";
+        let mid_actor = work_id(&occupancy_scope(mid, issue));
+        let hold = hold_record_path(&mid_actor);
+        write_text(&state, &mid_actor);
+        write_tagged_hold(&hold, mid, "disk-saver", 999999999, "gone", issue);
+        let (playbook, pending) = plant_release_records(issue);
+        let said = with_fake_on_path(&bin, || release(issue, "disk-saver")).unwrap();
+        (dir, said, state, mid_actor, hold, playbook, pending, log)
+    }
+
+    fn graph_breaks_the_lock(state: &Path, log: &Path, lock: &Path, claim_ok: bool) -> String {
+        let mut graph = format!("#!/bin/sh\nstate='{}'\n", state.display());
+        graph.push_str(&format!("log='{}'\n", log.display()));
+        graph.push_str("echo \"$*\" >> \"$log\"\n");
+        graph.push_str("cmd=\"$1\"\nid=\"$2\"\nshift 2\nactor=\n");
+        graph.push_str("while [ $# -gt 0 ]; do\n");
+        graph.push_str("  case \"$1\" in\n");
+        graph.push_str("    --assignee|--actor) actor=$2; shift 2 ;;\n");
+        graph.push_str("    *) shift ;;\n");
+        graph.push_str("  esac\ndone\n");
+        graph.push_str("case \"$cmd\" in\n");
+        graph.push_str("  get)\n");
+        graph.push_str("    [ -f \"$state\" ] || { echo 'not found' >&2; exit 1; }\n");
+        graph.push_str("    h=$(cat \"$state\")\n");
+        graph.push_str("    if [ -z \"$h\" ]; then\n");
+        graph.push_str(
+            "      echo \"$id ready task gen=1 assignee=00000000000000000000000000000000\"\n",
+        );
+        graph.push_str("    else echo \"$id claimed task gen=2 assignee=$h\"; fi ;;\n");
+        graph.push_str("  release)\n");
+        graph.push_str("    h=\n");
+        graph.push_str("    [ -f \"$state\" ] && h=$(cat \"$state\")\n");
+        graph.push_str("    if [ -z \"$h\" ]; then echo 'release: status ready' >&2; exit 1; fi\n");
+        graph.push_str("    if [ \"$h\" != \"$actor\" ]; then\n");
+        graph.push_str("      echo 'release: not assignee' >&2; exit 1; fi\n");
+        graph.push_str("    : > \"$state\"\n");
+        graph.push_str(&format!("    rm -f '{}'\n", lock.display()));
+        graph.push_str(&format!("    mkdir '{}'\n", lock.display()));
+        graph.push_str("    echo released ;;\n");
+        graph.push_str("  claim)\n");
+        if claim_ok {
+            graph.push_str("    printf '%s' \"$actor\" > \"$state\"\n");
+            graph.push_str("    echo claimed ;;\n");
+        } else {
+            graph.push_str("    echo 'claim: denied' >&2\n");
+            graph.push_str("    exit 1 ;;\n");
+        }
+        graph.push_str("  *) echo \"unexpected $cmd\" >&2; exit 1 ;;\n");
+        graph.push_str("esac\n");
+        graph
+    }
+
     /// A live `SEAT@OTHERTAG` hold sits beside a gone older tag.
     /// Linux reads that pid's comm from `/proc/<pid>/stat`.
     /// The `same_seat_hold` return leaves that live file in place.
@@ -123803,10 +126763,23 @@ lesson, due yesterday, seat ada
     /// first are refused.
     fn fake_claimdag(dir: &Path, log: &Path) {
         let (taken, free) = (work_id("proj-aaaa"), work_id("proj-bbbb"));
+        // A live foreign assignee is left in place. These finishes hand
+        // this seat's own node back, so `get` reports it ready. The
+        // generation stays 2, which is the generation `finish` passes.
+        // `claim --next` reads `ready` and `claim`, not this `get` line.
+        let none = "0".repeat(32);
         let script = format!(
-            "#!/bin/sh\necho \"claimdag $*\" >> '{log}'\ncase \"$1\" in\n  ready) echo '[{{\"id\":\"{taken}\",\"summary\":\"proj-aaaa\"}},{{\"id\":\"{free}\",\"summary\":\"proj-bbbb\"}}]' ;;\n  get) echo \"$2  claimed  task  gen=2  assignee={other}\" ;;\n  claim) [ \"$2\" = '{taken}' ] && {{ echo 'claim: status claimed' >&2; exit 1; }}; echo gen=2 ;;\n  complete) echo done ;;\nesac\n",
+            "#!/bin/sh\n\
+             echo \"claimdag $*\" >> '{log}'\n\
+             case \"$1\" in\n\
+               ready) echo '[{{\"id\":\"{taken}\",\"summary\":\"proj-aaaa\"}},\
+             {{\"id\":\"{free}\",\"summary\":\"proj-bbbb\"}}]' ;;\n\
+               get) echo \"$2  ready  task  gen=2  assignee={none}\" ;;\n\
+               claim) [ \"$2\" = '{taken}' ] && \
+             {{ echo 'claim: status claimed' >&2; exit 1; }}; echo gen=2 ;;\n\
+               complete) echo done ;;\n\
+             esac\n",
             log = log.display(),
-            other = "f".repeat(32),
         );
         let fake = dir.join("claimdag");
         crate::install_executable(&fake, script).unwrap();
