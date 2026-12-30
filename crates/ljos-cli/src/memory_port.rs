@@ -2898,8 +2898,269 @@ fn load_export_rows(place: &Place) -> Vec<Row> {
         .collect()
 }
 
+const KEPT_CACHE_MAGIC: &[u8; 8] = b"LJKEPT01";
+
+struct KeptCacheEntry {
+    name: String,
+    stamp: crate::private_file::SlotFileStamp,
+    has_row: bool,
+    id: String,
+    retired: bool,
+    seat: String,
+    row_json: Vec<u8>,
+}
+
+fn kept_cache_path(home: &Path) -> PathBuf {
+    let dir = home.join("kept");
+    let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let digest = sha256_hex(canonical.as_os_str().as_encoded_bytes());
+    crate::state_base_dir()
+        .join("cache")
+        .join(format!("kept-{}.bin", &digest[..24]))
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_u32(out, u32::try_from(bytes.len()).unwrap_or(u32::MAX));
+    out.extend_from_slice(bytes);
+}
+
+fn take_u32(cur: &mut &[u8]) -> Option<u32> {
+    if cur.len() < 4 {
+        return None;
+    }
+    let (head, rest) = cur.split_at(4);
+    *cur = rest;
+    Some(u32::from_le_bytes(head.try_into().ok()?))
+}
+
+fn take_u64(cur: &mut &[u8]) -> Option<u64> {
+    if cur.len() < 8 {
+        return None;
+    }
+    let (head, rest) = cur.split_at(8);
+    *cur = rest;
+    Some(u64::from_le_bytes(head.try_into().ok()?))
+}
+
+fn take_i64(cur: &mut &[u8]) -> Option<i64> {
+    if cur.len() < 8 {
+        return None;
+    }
+    let (head, rest) = cur.split_at(8);
+    *cur = rest;
+    Some(i64::from_le_bytes(head.try_into().ok()?))
+}
+
+fn take_bytes<'a>(cur: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = usize::try_from(take_u32(cur)?).ok()?;
+    if cur.len() < len {
+        return None;
+    }
+    let (head, rest) = cur.split_at(len);
+    *cur = rest;
+    Some(head)
+}
+
+fn take_string(cur: &mut &[u8]) -> Option<String> {
+    std::str::from_utf8(take_bytes(cur)?)
+        .ok()
+        .map(str::to_string)
+}
+
+fn encode_kept_cache(entries: &[KeptCacheEntry]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(entries.len() * 192 + 16);
+    out.extend_from_slice(KEPT_CACHE_MAGIC);
+    put_u32(&mut out, u32::try_from(entries.len()).unwrap_or(u32::MAX));
+    for entry in entries {
+        put_bytes(&mut out, entry.name.as_bytes());
+        put_u64(&mut out, entry.stamp.ino);
+        put_u64(&mut out, entry.stamp.size);
+        put_i64(&mut out, entry.stamp.mtime_sec);
+        put_i64(&mut out, entry.stamp.mtime_nsec);
+        put_i64(&mut out, entry.stamp.ctime_sec);
+        put_i64(&mut out, entry.stamp.ctime_nsec);
+        put_u32(&mut out, entry.stamp.mode);
+        let flags = u8::from(entry.has_row) | (u8::from(entry.retired) << 1);
+        out.push(flags);
+        if entry.has_row {
+            put_bytes(&mut out, entry.id.as_bytes());
+            put_bytes(&mut out, entry.seat.as_bytes());
+            put_bytes(&mut out, &entry.row_json);
+        }
+    }
+    out
+}
+
+fn decode_kept_cache(bytes: &[u8]) -> Option<std::collections::HashMap<String, KeptCacheEntry>> {
+    if bytes.len() < 12 || &bytes[..8] != KEPT_CACHE_MAGIC {
+        return None;
+    }
+    let mut cur = &bytes[8..];
+    let count = usize::try_from(take_u32(&mut cur)?).ok()?;
+    let mut map = std::collections::HashMap::with_capacity(count);
+    for _ in 0..count {
+        let name = take_string(&mut cur)?;
+        let stamp = crate::private_file::SlotFileStamp {
+            ino: take_u64(&mut cur)?,
+            size: take_u64(&mut cur)?,
+            mtime_sec: take_i64(&mut cur)?,
+            mtime_nsec: take_i64(&mut cur)?,
+            ctime_sec: take_i64(&mut cur)?,
+            ctime_nsec: take_i64(&mut cur)?,
+            mode: take_u32(&mut cur)?,
+        };
+        let flags = *cur.first()?;
+        cur = &cur[1..];
+        let has_row = (flags & 1) != 0;
+        let retired = (flags & 2) != 0;
+        let (id, seat, row_json) = if has_row {
+            (
+                take_string(&mut cur)?,
+                take_string(&mut cur)?,
+                take_bytes(&mut cur)?.to_vec(),
+            )
+        } else {
+            (String::new(), String::new(), Vec::new())
+        };
+        map.insert(
+            name.clone(),
+            KeptCacheEntry {
+                name,
+                stamp,
+                has_row,
+                id,
+                retired,
+                seat,
+                row_json,
+            },
+        );
+    }
+    cur.is_empty().then_some(map)
+}
+
+/// Load `kept/` entries through a single validated directory descriptor and an
+/// incremental `fstatat`-validated binary cache in `state_base_dir()/cache`.
+fn load_kept_entries(home: &Path) -> Vec<KeptCacheEntry> {
+    let Some(dir_fd) = crate::private_file::open_slot_dir(home, &["kept"]) else {
+        return Vec::new();
+    };
+    let dir_path = home.join("kept");
+    let Ok(entries) = std::fs::read_dir(&dir_path) else {
+        return Vec::new();
+    };
+    let mut names: Vec<std::ffi::OsString> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name())
+        .collect();
+    names.sort();
+
+    let cache_path = kept_cache_path(home);
+    let mut cached = crate::private_file::read_private_bytes(&cache_path)
+        .and_then(|bytes| decode_kept_cache(&bytes))
+        .unwrap_or_default();
+    let had_cache = !cached.is_empty();
+    let now_sec = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+
+    let mut out = Vec::with_capacity(names.len());
+    let mut dirty = false;
+    for os_name in names {
+        let Some(stamp) = crate::private_file::stat_slot_in_dir(&dir_fd, &os_name) else {
+            continue;
+        };
+        let name = os_name.to_string_lossy().into_owned();
+        let fresh =
+            (now_sec - stamp.mtime_sec).abs() <= 1 || (now_sec - stamp.ctime_sec).abs() <= 1;
+        if !fresh {
+            if let Some(entry) = cached.remove(&name) {
+                if entry.stamp == stamp {
+                    out.push(entry);
+                    continue;
+                }
+            }
+        } else {
+            cached.remove(&name);
+        }
+        dirty = true;
+        let Some(bytes) = crate::private_file::read_slot_in_dir(&dir_fd, &os_name) else {
+            continue;
+        };
+        match serde_json::from_slice::<Row>(&bytes) {
+            Ok(row) => {
+                let row_json = serde_json::to_vec(&row).unwrap_or(bytes);
+                let retired = row_retired(&row);
+                out.push(KeptCacheEntry {
+                    name,
+                    stamp,
+                    has_row: true,
+                    id: row.id,
+                    retired,
+                    seat: row.seat,
+                    row_json,
+                });
+            }
+            Err(_) => {
+                out.push(KeptCacheEntry {
+                    name,
+                    stamp,
+                    has_row: false,
+                    id: String::new(),
+                    retired: false,
+                    seat: String::new(),
+                    row_json: Vec::new(),
+                });
+            }
+        }
+    }
+    if !cached.is_empty() {
+        dirty = true;
+    }
+    if dirty || (!had_cache && !out.is_empty()) {
+        crate::write_private_cache(&cache_path, &encode_kept_cache(&out));
+    }
+    out
+}
+
+fn load_merged_kept_entries(home: &Path) -> Vec<KeptCacheEntry> {
+    let mut out = Vec::new();
+    let mut local = std::collections::BTreeSet::new();
+    if let Some(root) = drafts::slot(home).ok().filter(|dir| dir != home) {
+        for entry in load_kept_entries(&root) {
+            if entry.has_row {
+                local.insert(entry.id.clone());
+            }
+            out.push(entry);
+        }
+    }
+    for entry in load_kept_entries(home) {
+        if entry.has_row && local.contains(&entry.id) {
+            continue;
+        }
+        out.push(entry);
+    }
+    out
+}
+
 fn load_kept(place: &Place) -> Vec<Row> {
-    drafts::rows(&place.home, "kept")
+    load_merged_kept_entries(&place.home)
+        .into_iter()
+        .filter(|entry| entry.has_row)
+        .filter_map(|entry| serde_json::from_slice::<Row>(&entry.row_json).ok())
+        .collect()
 }
 
 fn load_attempts(place: &Place) -> Vec<Row> {
@@ -2933,8 +3194,14 @@ fn kept_row_of_seat(row: &Row, seat: &str) -> bool {
 fn load_search_rows(place: &Place, attempts: bool) -> Vec<Row> {
     let mut rows = load_index(place);
     rows.extend(
-        load_kept(place)
+        load_merged_kept_entries(&place.home)
             .into_iter()
+            .filter(|entry| {
+                entry.has_row
+                    && !entry.retired
+                    && (entry.seat.is_empty() || entry.seat == place.seat)
+            })
+            .filter_map(|entry| serde_json::from_slice::<Row>(&entry.row_json).ok())
             .filter(|row| kept_row_of_seat(row, &place.seat)),
     );
     if attempts {
@@ -3308,9 +3575,34 @@ pub(crate) fn retire_imported(id: &str, why: Option<&str>) -> Result<Option<Reti
 }
 
 fn collect_import_ids(home: &Path, ids: &mut Vec<String>) {
-    for row in import_rows(home) {
-        if !row_retired(&row) && !row.id.is_empty() {
-            ids.push(row.id);
+    let root = home.join("imports");
+    if let Ok(seats) = std::fs::read_dir(&root) {
+        let mut seats: Vec<_> = seats.filter_map(|entry| entry.ok()).collect();
+        seats.sort_by_key(|entry| entry.file_name());
+        for seat in seats {
+            let Ok(slots) = std::fs::read_dir(seat.path()) else {
+                continue;
+            };
+            let mut slots: Vec<_> = slots.filter_map(|entry| entry.ok()).collect();
+            slots.sort_by_key(|entry| entry.file_name());
+            for slot in slots {
+                let index = slot.path().join("index.jsonl");
+                let Some(text) = crate::private_file::read_slot_text(home, &index) else {
+                    continue;
+                };
+                for line in text.lines() {
+                    if let Ok(row) = serde_json::from_str::<Row>(line) {
+                        if !row_retired(&row) && !row.id.is_empty() {
+                            ids.push(row.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for entry in load_merged_kept_entries(home) {
+        if entry.has_row && !entry.retired && !entry.id.is_empty() {
+            ids.push(entry.id);
         }
     }
 }
@@ -3347,7 +3639,14 @@ fn import_rows(home: &Path) -> Vec<Row> {
 }
 
 fn load_kept_rows(home: &Path, rows: &mut Vec<Row>) {
-    rows.extend(drafts::rows(home, "kept"));
+    for entry in load_merged_kept_entries(home) {
+        if !entry.has_row {
+            continue;
+        }
+        if let Ok(row) = serde_json::from_slice::<Row>(&entry.row_json) {
+            rows.push(row);
+        }
+    }
 }
 
 fn retire_indexes(home: &Path, id: &str, why: Option<&str>) -> Result<Option<RetiredImport>> {
@@ -6039,5 +6338,88 @@ mod tests {
             limit_span(Duration::from_millis(1500) + Duration::from_micros(200)),
             "1501 ms"
         );
+    }
+
+    #[test]
+    fn kept_cache_reuses_unchanged_rows_and_drops_invalid_files() {
+        let _env = crate::test_env_lock();
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let slot = root.path().join("slot");
+        let kept = slot.join("kept");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        crate::change_mode(root.path(), 0o700).unwrap();
+        crate::change_mode(&home, 0o700).unwrap();
+
+        let saved_home = std::env::var_os("HOME");
+        let saved_xdg = std::env::var_os("XDG_DATA_HOME");
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_DATA_HOME", home.join(".local/share"));
+        }
+
+        let place = Place {
+            home: slot.clone(),
+            seat: "alice".to_string(),
+            machine: "box".to_string(),
+        };
+        write_kept(
+            &place,
+            "first kept lesson",
+            "lesson",
+            "oversize",
+            "cap",
+            "stored-local",
+        )
+        .unwrap();
+        write_kept(
+            &place,
+            "second kept lesson",
+            "lesson",
+            "oversize",
+            "cap",
+            "stored-local",
+        )
+        .unwrap();
+
+        let mut ids = Vec::new();
+        collect_import_ids(&slot, &mut ids);
+        assert_eq!(ids.len(), 2);
+        assert!(kept_cache_path(&slot).is_file());
+
+        let first_path = kept.join(format!("{}.json", sha256_hex(b"first kept lesson")));
+        crate::change_mode(&first_path, 0o666).unwrap();
+        let link_path = kept.join("linked.json");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "links a path that is not a git hook"
+        )]
+        std::os::unix::fs::symlink(
+            kept.join(format!("{}.json", sha256_hex(b"second kept lesson"))),
+            &link_path,
+        )
+        .unwrap();
+
+        let mut after = Vec::new();
+        collect_import_ids(&slot, &mut after);
+        assert_eq!(
+            after,
+            vec![format!("local:{}", sha256_hex(b"second kept lesson"))]
+        );
+        let rows = load_search_rows(&place, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "second kept lesson");
+
+        unsafe {
+            match saved_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match saved_xdg {
+                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+        }
     }
 }

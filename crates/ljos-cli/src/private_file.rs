@@ -262,6 +262,84 @@ fn open_dir_in(dir: &File, name: &std::ffi::OsStr) -> Option<File> {
     Some(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Metadata fingerprint of a slot file checked without following links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlotFileStamp {
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+    pub mode: u32,
+}
+
+/// Open a directory beneath `root` without following any link along `parts`.
+pub(crate) fn open_slot_dir(root: &Path, parts: &[&str]) -> Option<File> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens a path that is not a git hook"
+    )]
+    let mut dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(root)
+        .ok()?;
+    for part in parts {
+        dir = open_dir_in(&dir, std::ffi::OsStr::new(part))?;
+    }
+    Some(dir)
+}
+
+/// Stat `name` inside an already-opened slot directory `dir` without following
+/// a link, returning its stamp only when it is a plain file with one name that
+/// not every user can write.
+pub(crate) fn stat_slot_in_dir(dir: &File, name: &std::ffi::OsStr) -> Option<SlotFileStamp> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let name = std::ffi::CString::new(name.as_bytes()).ok()?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is an open descriptor, `name` is a valid C string, and `st` is valid for writes.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    #[allow(clippy::useless_conversion)] // st_mode is u16 on macOS and u32 on Linux
+    let mode = u32::from(st.st_mode);
+    #[allow(clippy::useless_conversion)]
+    if (mode & u32::from(libc::S_IFMT)) != u32::from(libc::S_IFREG) {
+        return None;
+    }
+    if st.st_nlink != 1 || (mode & WORLD_WRITE) != 0 {
+        return None;
+    }
+    Some(SlotFileStamp {
+        ino: st.st_ino,
+        size: u64::try_from(st.st_size).ok()?,
+        mtime_sec: st.st_mtime,
+        mtime_nsec: st.st_mtime_nsec,
+        ctime_sec: st.st_ctime,
+        ctime_nsec: st.st_ctime_nsec,
+        mode,
+    })
+}
+
+/// Read `name` from an already-opened slot directory `dir`, applying the same
+/// plain-file and mode checks as [`read_slot_file`].
+pub(crate) fn read_slot_in_dir(dir: &File, name: &std::ffi::OsStr) -> Option<Vec<u8>> {
+    let (mut file, meta) = open_plain_in(dir, name)?;
+    (meta.mode() & WORLD_WRITE == 0).then_some(())?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 /// The bytes of a file in the tracker's memory slot `root`, or `None` when
 /// it is not a plain file there. This is how a search, `ljos forget`,
 /// `ljos show` and `ljos memory integrate` read the slot's index, kept
@@ -292,16 +370,20 @@ pub(crate) fn read_slot_file(root: &Path, path: &Path) -> Option<Vec<u8>> {
         };
         dir = open_dir_in(&dir, part)?;
     }
-    let (mut file, meta) = open_plain_in(&dir, name)?;
-    (meta.mode() & WORLD_WRITE == 0).then_some(())?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    read_slot_in_dir(&dir, name)
 }
 
 /// The text of a slot file, see [`read_slot_file`].
 pub(crate) fn read_slot_text(root: &Path, path: &Path) -> Option<String> {
     String::from_utf8(read_slot_file(root, path)?).ok()
+}
+
+/// The whole bytes of the kept file at `path`, see [`open_private_file`].
+pub(crate) fn read_private_bytes(path: &Path) -> Option<Vec<u8>> {
+    let mut file = open_private_file(path)?.0;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// The whole text of the kept file at `path`, see [`open_private_file`].

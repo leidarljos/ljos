@@ -27120,6 +27120,22 @@ fn keep_rows(path: &Path, stamp: &str, seat: &str, rows: &[Row], trusted: bool) 
     }
 }
 
+/// Write a private `0600` cache file atomically into a `0700` directory.
+/// Errors are ignored by callers because every cache can be rebuilt from source.
+pub(crate) fn write_private_cache(path: &Path, bytes: &[u8]) {
+    let Some(dir) = path.parent() else { return };
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cache".to_string());
+    let tmp = dir.join(format!(".{base}.{}.{seq}.tmp", std::process::id()));
+    if write_private_through(dir, &tmp, path, bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// Write `bytes` to `tmp` and rename it to `path`. A directory made for
 /// the purpose is `0700` and the file is `0600`, because a kept listing is
 /// the seat's memory. A directory that is already there is used only when
@@ -30767,14 +30783,12 @@ pub fn packset_forget(id: &str, why: Option<&str>) -> Result<Value> {
     let mut ids: Vec<String> = packed
         .as_ref()
         .ok()
-        .and_then(|client| atoms_lean(client, &client.workspace()).ok())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|atom| atom["id"].as_str().map(str::to_string))
-        .collect();
+        .and_then(|client| pack_atom_ids(client, &client.workspace()).ok())
+        .unwrap_or_default();
     let pack_ids = ids.clone();
+    let mut seen: std::collections::HashSet<String> = ids.iter().cloned().collect();
     for imported in memory_port::import_row_ids() {
-        if !ids.iter().any(|id| id == &imported) {
+        if seen.insert(imported.clone()) {
             ids.push(imported);
         }
     }
@@ -68748,23 +68762,165 @@ pub fn row_is_raw_tab(line: &str) -> bool {
     line.matches('\t').count() >= 2
 }
 
+/// Status stamp `(raw_last_write_ts, "{ts}:{live}:{tomb}")` for on-disk pack
+/// caches, or `None` when the listener omits `last_write_ts`.
+fn pack_cache_stamp(client: &PacksetClient) -> Option<(String, String)> {
+    client.status(None).ok().and_then(|st| {
+        let ts = st
+            .get("last_write_ts")?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let live = st.get("live").and_then(Value::as_u64).unwrap_or(0);
+        let tomb = st.get("tombstone").and_then(Value::as_u64).unwrap_or(0);
+        Some((ts.to_string(), format!("{ts}:{live}:{tomb}")))
+    })
+}
+
+/// Stable short cache key scoping an on-disk pack cache to one listener URL,
+/// workspace, seat, and bearer token tag.
+fn pack_cache_digest(client: &PacksetClient, workspace: &str, seat: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let who = carried_token_tag()
+        .map(|tag| format!("t{tag}"))
+        .unwrap_or_else(|| "open".to_string());
+    let mut h = Sha256::new();
+    h.update(client.base().as_bytes());
+    h.update([0]);
+    h.update(workspace.as_bytes());
+    h.update([0]);
+    h.update(seat.as_bytes());
+    h.update([0]);
+    h.update(who.as_bytes());
+    hex::encode(&h.finalize()[..12])
+}
+
+fn write_pack_ids_cache(path: &Path, stamp: &str, ids: &[String]) {
+    let mut buf = String::with_capacity(ids.len() * 34 + 64);
+    buf.push_str(stamp);
+    buf.push('\t');
+    buf.push_str(env!("CARGO_PKG_VERSION"));
+    buf.push('\n');
+    for id in ids {
+        buf.push_str(id);
+        buf.push('\n');
+    }
+    write_private_cache(path, buf.as_bytes());
+}
+
+/// Pack atom ids for `workspace`, reusing in-process listing memos, an
+/// on-disk stamp-validated id cache, or a hook's private kept listing so
+/// repeated searches do not download and parse the full workspace listing
+/// when `last_write_ts` has not moved.
+fn pack_atom_ids(client: &PacksetClient, workspace: &str) -> Result<Vec<String>> {
+    if atoms_memo_on() {
+        let memo_key = format!(
+            "{}/v1/atoms|true|workspace={workspace}|embedding=omit",
+            client.base()
+        );
+        if let Some((rows, _)) = memo_listing(&ROW_LISTINGS, &memo_key) {
+            return Ok(rows
+                .iter()
+                .filter_map(|row| row.id.as_ref().and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect());
+        }
+        if let Some((atoms, _)) = memo_listing(&ATOM_LISTINGS, &memo_key) {
+            return Ok(atoms
+                .iter()
+                .filter_map(|atom| atom.get("id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect());
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct IdRow {
+        #[serde(default)]
+        id: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct IdsBody {
+        #[serde(default)]
+        atoms: Vec<IdRow>,
+    }
+
+    let status_stamps = pack_cache_stamp(client);
+    let seat = seat_name();
+    let cache_path = status_stamps.as_ref().map(|_| {
+        let digest = pack_cache_digest(client, workspace, &seat);
+        state_base_dir()
+            .join("cache")
+            .join(format!("pack-ids-{digest}.txt"))
+    });
+    if let (Some(path), Some((_, stamp))) = (&cache_path, &status_stamps) {
+        if let Some(text) = private_file::read_private_file(path) {
+            let mut lines = text.lines();
+            let expected = format!("{stamp}\t{}", env!("CARGO_PKG_VERSION"));
+            if lines.next() == Some(expected.as_str()) {
+                let ids: Vec<String> = lines
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                return Ok(ids);
+            }
+        }
+    }
+    if std::env::var_os("LJOS_IN_HOOK").is_some() {
+        if let (Some((raw_stamp, _)), Some(path)) =
+            (&status_stamps, listing_cache_path(workspace, true))
+        {
+            if let Some((rows, _)) = cached_listing::<IdRow>(&path, raw_stamp, &seat) {
+                return Ok(rows
+                    .into_iter()
+                    .map(|row| row.id.trim().to_string())
+                    .filter(|id| !id.is_empty())
+                    .collect());
+            }
+        }
+    }
+
+    let query = [("workspace", workspace), ("embedding", "omit")];
+    let armed = pack_link::clock_armed();
+    let slice = if armed {
+        pack_call_budget().min(pack_timeout())
+    } else {
+        pack_timeout().min(atoms_timeout())
+    };
+    let ans = client
+        .roundtrip("GET", "/v1/atoms", &query, None, true, slice)
+        .map_err(anyhow::Error::from)?;
+    if !(200..300).contains(&ans.status) {
+        anyhow::bail!("GET /v1/atoms returned status {}", ans.status);
+    }
+    let parsed: IdsBody = serde_json::from_str(&ans.body)?;
+    let ids: Vec<String> = parsed
+        .atoms
+        .into_iter()
+        .map(|row| row.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if let (Some(path), Some((_, stamp))) = (&cache_path, &status_stamps) {
+        write_pack_ids_cache(path, stamp, &ids);
+    }
+    Ok(ids)
+}
+
 /// Pack atom ids and imported row ids. The same list `ljos forget` matches.
 pub fn memory_ids() -> Vec<String> {
     let mut ids: Vec<String> = pack()
         .ok()
-        .and_then(|client| atoms_lean(&client, &client.workspace()).ok())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|atom| {
-            atom["id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-        })
-        .collect();
+        .and_then(|client| pack_atom_ids(&client, &client.workspace()).ok())
+        .unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> = ids.iter().cloned().collect();
     for imported in memory_port::import_row_ids() {
-        if !ids.iter().any(|id| id == &imported) {
+        if seen.insert(imported.clone()) {
             ids.push(imported);
         }
     }
@@ -68774,12 +68930,18 @@ pub fn memory_ids() -> Vec<String> {
 /// [`memory_ids`] plus any hit id that list does not already hold.
 #[must_use]
 pub fn search_id_space(hits: &[Hit]) -> Vec<String> {
+    // Ticket hits print their full ticket id and never consult the prefix
+    // table, so a non-empty ticket-only page skips scanning memory ids.
+    if !hits.is_empty() && hits.iter().all(|hit| hit.kind == "ticket") {
+        return Vec::new();
+    }
     let mut ids = memory_ids();
+    let mut seen: std::collections::HashSet<String> = ids.iter().cloned().collect();
     for hit in hits {
         let Some(id) = hit.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
             continue;
         };
-        if !ids.iter().any(|have| have == id) {
+        if seen.insert(id.to_string()) {
             ids.push(id.to_string());
         }
     }
@@ -68947,6 +69109,27 @@ impl StoredBy {
             Self::ToolEcho => "a tool",
             Self::External => "outside this machine",
             Self::Person | Self::Agent => "an agent",
+        }
+    }
+
+    fn to_byte(self) -> u8 {
+        match self {
+            Self::Person => 0,
+            Self::Peer => 1,
+            Self::ToolEcho => 2,
+            Self::External => 3,
+            Self::Agent => 4,
+        }
+    }
+
+    fn from_byte(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Person),
+            1 => Some(Self::Peer),
+            2 => Some(Self::ToolEcho),
+            3 => Some(Self::External),
+            4 => Some(Self::Agent),
+            _ => None,
         }
     }
 }
@@ -69129,6 +69312,226 @@ pub(crate) fn keep_origin(atom: &impl Claim) {
     }
 }
 
+const PACK_ORIGINS_MAGIC: &[u8; 10] = b"LJOSORIG\x01\0";
+
+fn push_origin_str(buf: &mut Vec<u8>, s: &str) -> Option<()> {
+    let len = u32::try_from(s.len()).ok()?;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+    Some(())
+}
+
+fn read_origin_u32(bytes: &[u8], pos: &mut usize) -> Option<usize> {
+    let end = pos.checked_add(4)?;
+    let slice = bytes.get(*pos..end)?;
+    let raw = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    *pos = end;
+    usize::try_from(raw).ok()
+}
+
+fn read_origin_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    let len = read_origin_u32(bytes, pos)?;
+    let end = pos.checked_add(len)?;
+    let slice = bytes.get(*pos..end)?;
+    *pos = end;
+    std::str::from_utf8(slice).ok()
+}
+
+fn write_pack_origins_cache<T: Claim>(path: &Path, stamp: &str, atoms: &[T]) {
+    let header = format!("{stamp}\t{}", env!("CARGO_PKG_VERSION"));
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut unique: Vec<(&str, &T)> = Vec::with_capacity(atoms.len());
+    for atom in atoms {
+        if let Some(id) = atom.field("id").and_then(Value::as_str) {
+            if seen.insert(id) {
+                unique.push((id, atom));
+            }
+        }
+    }
+    let Ok(count) = u32::try_from(unique.len()) else {
+        return;
+    };
+    let mut buf = Vec::with_capacity(unique.len().saturating_mul(160) + 64);
+    buf.extend_from_slice(PACK_ORIGINS_MAGIC);
+    if push_origin_str(&mut buf, &header).is_none() {
+        return;
+    }
+    buf.extend_from_slice(&count.to_le_bytes());
+    let mut body = Vec::with_capacity(256);
+    for (id, atom) in unique {
+        let tombstone = u8::from(
+            atom.field("tombstone")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
+        let stored_code = stored_by(atom).to_byte();
+        let valid_to = atom
+            .field("valid_to")
+            .and_then(Value::as_str)
+            .filter(|to| !to.is_empty())
+            .unwrap_or("");
+        let source_seat = atom
+            .field("source")
+            .and_then(|source| source.get("seat"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|seat| !seat.is_empty())
+            .unwrap_or("");
+        let kind = atom
+            .field("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let text = atom
+            .field("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        body.clear();
+        body.push(tombstone);
+        body.push(stored_code);
+        if push_origin_str(&mut body, valid_to).is_none()
+            || push_origin_str(&mut body, source_seat).is_none()
+            || push_origin_str(&mut body, kind).is_none()
+            || push_origin_str(&mut body, text).is_none()
+        {
+            return;
+        }
+        let Ok(body_len) = u32::try_from(body.len()) else {
+            return;
+        };
+        if push_origin_str(&mut buf, id).is_none() {
+            return;
+        }
+        buf.extend_from_slice(&body_len.to_le_bytes());
+        buf.extend_from_slice(&body);
+    }
+    write_private_cache(path, &buf);
+}
+
+fn read_pack_origins_cache(path: &Path, stamp: &str, ids: &[&str], now: &str) -> bool {
+    struct CachedOrigin<'a> {
+        tombstone: bool,
+        stored_by: StoredBy,
+        valid_to: &'a str,
+        source_seat: &'a str,
+        kind: &'a str,
+        text: &'a str,
+    }
+
+    let Some(bytes) = private_file::read_private_bytes(path) else {
+        return false;
+    };
+    if !bytes.starts_with(PACK_ORIGINS_MAGIC) {
+        return false;
+    }
+    let mut pos = PACK_ORIGINS_MAGIC.len();
+    let Some(header) = read_origin_str(&bytes, &mut pos) else {
+        return false;
+    };
+    let expected = format!("{stamp}\t{}", env!("CARGO_PKG_VERSION"));
+    if header != expected {
+        return false;
+    }
+    let Some(count) = read_origin_u32(&bytes, &mut pos) else {
+        return false;
+    };
+    let mut wanted: std::collections::HashMap<&str, Option<CachedOrigin<'_>>> =
+        ids.iter().map(|&id| (id, None)).collect();
+    for _ in 0..count {
+        let Some(id) = read_origin_str(&bytes, &mut pos) else {
+            return false;
+        };
+        let Some(body_len) = read_origin_u32(&bytes, &mut pos) else {
+            return false;
+        };
+        let Some(body_end) = pos.checked_add(body_len) else {
+            return false;
+        };
+        if body_end > bytes.len() {
+            return false;
+        }
+        if let Some(slot) = wanted.get_mut(id) {
+            if slot.is_none() {
+                let mut cur = pos;
+                let Some(&tomb_byte) = bytes.get(cur) else {
+                    return false;
+                };
+                cur += 1;
+                let Some(&by_byte) = bytes.get(cur) else {
+                    return false;
+                };
+                cur += 1;
+                let Some(by) = StoredBy::from_byte(by_byte) else {
+                    return false;
+                };
+                let Some(valid_to) = read_origin_str(&bytes, &mut cur) else {
+                    return false;
+                };
+                let Some(source_seat) = read_origin_str(&bytes, &mut cur) else {
+                    return false;
+                };
+                let Some(kind) = read_origin_str(&bytes, &mut cur) else {
+                    return false;
+                };
+                let Some(text) = read_origin_str(&bytes, &mut cur) else {
+                    return false;
+                };
+                if cur != body_end {
+                    return false;
+                }
+                *slot = Some(CachedOrigin {
+                    tombstone: tomb_byte != 0,
+                    stored_by: by,
+                    valid_to,
+                    source_seat,
+                    kind,
+                    text,
+                });
+            }
+        }
+        pos = body_end;
+    }
+    if pos != bytes.len() {
+        return false;
+    }
+    for &id in ids {
+        match wanted.get(id).and_then(Option::as_ref) {
+            Some(entry)
+                if packset_core::atom::is_live(
+                    entry.tombstone,
+                    (!entry.valid_to.is_empty()).then_some(entry.valid_to),
+                    now,
+                ) =>
+            {
+                stored_origins()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(id.to_string(), Some(entry.stored_by));
+                {
+                    let mut map = own_seats()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if entry.source_seat.is_empty() {
+                        map.remove(id);
+                    } else {
+                        map.insert(id.to_string(), entry.source_seat.to_string());
+                    }
+                }
+                stored_bodies()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        id.to_string(),
+                        (entry.kind.to_string(), entry.text.to_string()),
+                    );
+            }
+            _ => record_origin(id, None),
+        }
+    }
+    true
+}
+
 /// Record the stored origin of each hit from the pack's listing, read
 /// fresh: the pack can change a held atom's origin in place, and a
 /// long-lived process must not name a hit by the origin it read before.
@@ -69156,7 +69559,28 @@ fn keep_origins_of<'a>(
         }
         return;
     }
-    let atoms = match rows_listed(client, &client.workspace()) {
+    let workspace = client.workspace();
+    let now = now_utc();
+    let cache_info = if atoms_memo_on() {
+        None
+    } else {
+        pack_cache_stamp(client).map(|(_, stamp)| {
+            let seat = seat_name();
+            let digest = pack_cache_digest(client, &workspace, &seat);
+            let dir = state_base_dir().join("cache");
+            (
+                dir.join(format!("pack-origins-{digest}.bin")),
+                dir.join(format!("pack-ids-{digest}.txt")),
+                stamp,
+            )
+        })
+    };
+    if let Some((ref origins_path, _, ref stamp)) = cache_info {
+        if read_pack_origins_cache(origins_path, stamp, &ids, &now) {
+            return;
+        }
+    }
+    let atoms = match rows_listed(client, &workspace) {
         Ok((atoms, true)) => atoms,
         _ => {
             if clear_on_miss {
@@ -69165,7 +69589,17 @@ fn keep_origins_of<'a>(
             return;
         }
     };
-    let now = now_utc();
+    if let Some((ref origins_path, ref ids_path, ref stamp)) = cache_info {
+        write_pack_origins_cache(origins_path, stamp, &atoms);
+        let ids_list: Vec<String> = atoms
+            .iter()
+            .filter_map(|row| row.id.as_ref().and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
+        write_pack_ids_cache(ids_path, stamp, &ids_list);
+    }
     // Look up only the hit ids in one pass (first row wins), avoiding both
     // a full-listing HashMap allocation and thousands of mutex inserts for
     // rows this search did not return.
@@ -127830,5 +128264,136 @@ mod claim_chunks_tests {
         let captured = std::fs::read(&capture_path).unwrap();
         let (decoded_argv, _cwd) = crate::wire::decode_policy_shell_check(&captured).unwrap();
         assert_eq!(decoded_argv, argv);
+    }
+
+    #[test]
+    fn pack_origins_cache_round_trips_and_enforces_liveness_stamp_and_privacy() {
+        let _env_read = crate::test_env_read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        crate::change_mode(dir.path(), 0o700).unwrap();
+        let cache = dir.path().join("pack-origins-test.bin");
+        let stamp = "2026-12-24T16:00:00Z:4:1";
+        let atoms = vec![
+            serde_json::json!({
+                "id": "pack-orig-test-person",
+                "kind": "preference",
+                "text": "prefer strict checks",
+                "origin": "user-declared",
+                "source": {"basis": "person", "seat": "owner-seat"}
+            }),
+            serde_json::json!({
+                "id": "pack-orig-test-person",
+                "kind": "preference",
+                "text": "duplicate row must not override first",
+                "origin": "agent-derived",
+                "source": {"basis": "agent"}
+            }),
+            serde_json::json!({
+                "id": "pack-orig-test-agent",
+                "kind": "lesson",
+                "text": "own seat note",
+                "origin": "agent-derived",
+                "source": {"seat": "writer-seat"}
+            }),
+            serde_json::json!({
+                "id": "pack-orig-test-tomb",
+                "kind": "fact",
+                "text": "deleted row",
+                "origin": "user-declared",
+                "tombstone": true,
+                "source": {"basis": "person"}
+            }),
+            serde_json::json!({
+                "id": "pack-orig-test-expired",
+                "kind": "fact",
+                "text": "expired row",
+                "origin": "user-declared",
+                "valid_to": "2026-12-24T15:00:00Z",
+                "source": {"basis": "person"}
+            }),
+        ];
+        super::write_pack_origins_cache(&cache, stamp, &atoms);
+
+        let ids = [
+            "pack-orig-test-person",
+            "pack-orig-test-agent",
+            "pack-orig-test-tomb",
+            "pack-orig-test-expired",
+            "pack-orig-test-absent",
+        ];
+        assert!(super::read_pack_origins_cache(
+            &cache,
+            stamp,
+            &ids,
+            "2026-12-24T16:30:00Z"
+        ));
+        assert_eq!(
+            super::recorded_origin("pack-orig-test-person"),
+            Some(super::StoredBy::Person)
+        );
+        assert_eq!(
+            super::recorded_origin("pack-orig-test-agent"),
+            Some(super::StoredBy::Agent)
+        );
+        assert_eq!(super::recorded("pack-orig-test-tomb"), Some(None));
+        assert_eq!(super::recorded("pack-orig-test-expired"), Some(None));
+        assert_eq!(super::recorded("pack-orig-test-absent"), Some(None));
+        assert_eq!(
+            super::stored_bodies()
+                .lock()
+                .unwrap()
+                .get("pack-orig-test-person")
+                .cloned(),
+            Some(("preference".to_string(), "prefer strict checks".to_string()))
+        );
+        assert_eq!(
+            super::own_seats()
+                .lock()
+                .unwrap()
+                .get("pack-orig-test-agent")
+                .cloned(),
+            Some("writer-seat".to_string())
+        );
+
+        // Before valid_to expires, the same cache reports the row live.
+        assert!(super::read_pack_origins_cache(
+            &cache,
+            stamp,
+            &["pack-orig-test-expired"],
+            "2026-12-24T14:00:00Z"
+        ));
+        assert_eq!(
+            super::recorded_origin("pack-orig-test-expired"),
+            Some(super::StoredBy::Person)
+        );
+
+        // Wrong stamp misses cleanly.
+        assert!(!super::read_pack_origins_cache(
+            &cache,
+            "2026-12-24T17:00:00Z:4:1",
+            &ids,
+            "2026-12-24T16:30:00Z"
+        ));
+
+        // Truncated bytes miss cleanly.
+        let mut raw = std::fs::read(&cache).unwrap();
+        raw.pop();
+        let trunc = dir.path().join("pack-origins-trunc.bin");
+        super::write_private_cache(&trunc, &raw);
+        assert!(!super::read_pack_origins_cache(
+            &trunc,
+            stamp,
+            &ids,
+            "2026-12-24T16:30:00Z"
+        ));
+
+        // Group/world-writable cache file is rejected by private_file.
+        crate::change_mode(&cache, 0o664).unwrap();
+        assert!(!super::read_pack_origins_cache(
+            &cache,
+            stamp,
+            &ids,
+            "2026-12-24T16:30:00Z"
+        ));
     }
 }
