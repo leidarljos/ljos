@@ -8,10 +8,11 @@
 //! like an exact word, and ljos then put this seat's rows ahead of a closer
 //! row from anyone else.
 //!
-//! The score here is BM25 (`k1 = 1.2`, `b = 0.75`) over identifier-aware
-//! tokens. A title or a tag counts twice a body word. Query words that sit
-//! next to each other add a proximity bonus. This seat's own row is multiplied
-//! by [`SEAT_BOOST`], which is not enough to pass a clearly closer row.
+//! The score here is BM25 over identifier-aware tokens. Idf and length
+//! saturation come from `packset_core::bm25`. A title or a tag counts
+//! twice a body word. Query words that sit next to each other add a
+//! proximity bonus. This seat's own row is multiplied by [`SEAT_BOOST`],
+//! which is not enough to pass a clearly closer row.
 //! A row that matches any query term is a candidate. More matched terms rank
 //! higher, then rarer terms. Matching is case-insensitive. A light suffix
 //! rule treats `narration`, `narrated` and `narrate` as one word, and `video`
@@ -29,12 +30,6 @@ const FIELD_WEIGHT: f64 = 2.0;
 /// this seat ahead of the same word in a slightly shorter row from another
 /// seat. It does not pass a row that covers more of the query.
 const SEAT_BOOST: f64 = 1.20;
-
-/// BM25 term-frequency saturation. Robertson and Zaragoza, 2009.
-const K1: f64 = 1.2;
-
-/// How much document length counts. 0 is none, 1 is full.
-const B: f64 = 0.75;
 
 /// How many rows a word must sit in before a word that is in every row
 /// is common. Two lessons can share a word. That store is too small for
@@ -1602,11 +1597,15 @@ fn average_body_len(docs: &[Prepared]) -> f64 {
     (total as f64 / docs.len() as f64).max(1.0)
 }
 
+/// Inverse document frequency from [`packset_core::bm25`].
+///
+/// A term in no row is 0. The packset function is defined when `df` is 0,
+/// so this guard is what keeps that term at 0.
 pub(crate) fn idf(n: f64, df: usize) -> f64 {
     if df == 0 {
         return 0.0;
     }
-    ((n - df as f64 + 0.5) / (df as f64 + 0.5) + 1.0).ln()
+    packset_core::bm25::idf(n, df as f64)
 }
 
 fn bm25(
@@ -1625,8 +1624,7 @@ fn bm25(
     for term in bag {
         *freq.entry(term.as_str()).or_insert(0.0) += 1.0;
     }
-    let dl = len as f64;
-    let norm = 1.0 - B + B * dl / avgdl;
+    let norm = packset_core::bm25::length_norm(len as f64, avgdl);
     let mut score = 0.0;
     let mut seen = std::collections::BTreeSet::new();
     for written in concepts {
@@ -1649,8 +1647,7 @@ fn bm25(
             }
             exact = true;
             let weight = idf(n, docs_with);
-            let tf = count * (K1 + 1.0) / (count + K1 * norm);
-            term_score += weight * tf;
+            term_score += weight * norm.saturation(count);
         }
         if !exact {
             term_score += form_term_score(&concept, &freq, form_df, n, norm);
@@ -1667,7 +1664,7 @@ fn form_term_score(
     freq: &std::collections::HashMap<&str, f64>,
     form_df: &std::collections::HashMap<String, usize>,
     n: f64,
-    norm: f64,
+    norm: packset_core::bm25::LengthNorm,
 ) -> f64 {
     let mut best: f64 = 0.0;
     let mut terms = Vec::new();
@@ -1692,8 +1689,7 @@ fn form_term_score(
             continue;
         }
         let weight = idf(n, docs_with);
-        let tf = count * (K1 + 1.0) / (count + K1 * norm);
-        best = best.max(weight * tf);
+        best = best.max(weight * norm.saturation(count));
     }
     best
 }

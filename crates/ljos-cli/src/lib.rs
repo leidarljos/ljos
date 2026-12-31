@@ -13429,10 +13429,9 @@ fn document_frequency(
 
 /// BM25 over `query`, with document frequency from this seat's own pack.
 ///
-/// `k1 = 1.2` and `b = 0.75` follow Robertson and Zaragoza, “The
-/// Probabilistic Relevance Framework: BM25 and Beyond” (2009). Query
-/// weights let a ticket title count more than its longer body without
-/// changing the corpus statistics.
+/// Idf and length saturation come from [`packset_core::bm25`]. The mean
+/// document length is at least 1. Query weights let a ticket title count
+/// more than its longer body without changing the corpus statistics.
 fn bm25_scores(docs: &[Tokens], query: &[(String, f64)]) -> Vec<f64> {
     if query.is_empty() || docs.is_empty() {
         return vec![0.0; docs.len()];
@@ -13441,15 +13440,26 @@ fn bm25_scores(docs: &[Tokens], query: &[(String, f64)]) -> Vec<f64> {
     let n = docs.len();
     let avgdl = docs.iter().map(|doc| doc.len()).sum::<usize>() as f64 / n as f64;
     let avgdl = avgdl.max(1.0);
-    const K1: f64 = 1.2;
-    const B: f64 = 0.75;
+    let n_f = n as f64;
+    let idf: Vec<f64> = query
+        .iter()
+        .map(|(term, _)| {
+            let docs_with = df.get(term).copied().unwrap_or(0);
+            if docs_with == 0 {
+                0.0
+            } else {
+                packset_core::bm25::idf(n_f, docs_with as f64)
+            }
+        })
+        .collect();
     docs.iter()
         .map(|doc| {
-            let dl = doc.len() as f64;
+            let norm = packset_core::bm25::length_norm(doc.len() as f64, avgdl);
             query
                 .iter()
-                .filter(|(_, weight)| *weight > 0.0)
-                .map(|(term, weight)| {
+                .enumerate()
+                .filter(|(_, (_, weight))| *weight > 0.0)
+                .map(|(qi, (term, weight))| {
                     let docs_with = df.get(term).copied().unwrap_or(0);
                     if docs_with == 0 {
                         return 0.0;
@@ -13458,10 +13468,7 @@ fn bm25_scores(docs: &[Tokens], query: &[(String, f64)]) -> Vec<f64> {
                     if freq == 0.0 {
                         return 0.0;
                     }
-                    let idf =
-                        ((n as f64 - docs_with as f64 + 0.5) / (docs_with as f64 + 0.5) + 1.0).ln();
-                    let norm = freq * (K1 + 1.0) / (freq + K1 * (1.0 - B + B * dl / avgdl));
-                    weight * idf * norm
+                    weight * idf[qi] * norm.saturation(freq)
                 })
                 .sum()
         })
@@ -13711,7 +13718,8 @@ fn lexical_match_scores(texts: &[&str], cue: &str) -> Vec<f64> {
 
 /// [`lexical_match_scores`] directly over [`RawSidecar`] byte slices so
 /// full-listing scoring does not allocate token vectors or lock global text
-/// memos for rows that do not match the cue.
+/// memos for rows that do not match the cue. Idf and length saturation
+/// come from [`packset_core::bm25`].
 fn lexical_match_scores_sidecar(raw: &str, ranges: &[SidecarRanges], cue: &str) -> Vec<f64> {
     let n = ranges.len();
     let query = match_tokens(cue);
@@ -13761,15 +13769,14 @@ fn lexical_match_scores_sidecar(raw: &str, ranges: &[SidecarRanges], cue: &str) 
             }
         }
         let avgdl = (total_dl as f64 / n as f64).max(1.0);
-        const K1: f64 = 1.2;
-        const B: f64 = 0.75;
+        let n_f = n as f64;
         let idf: Vec<f64> = df
             .iter()
             .map(|&docs_with| {
                 if docs_with == 0 {
                     0.0
                 } else {
-                    ((n as f64 - docs_with as f64 + 0.5) / (docs_with as f64 + 0.5) + 1.0).ln()
+                    packset_core::bm25::idf(n_f, docs_with as f64)
                 }
             })
             .collect();
@@ -13780,14 +13787,10 @@ fn lexical_match_scores_sidecar(raw: &str, ranges: &[SidecarRanges], cue: &str) 
                 if row_hits.is_empty() {
                     return 0.0;
                 }
-                let dl = doc_dl[i] as f64;
+                let norm = packset_core::bm25::length_norm(doc_dl[i] as f64, avgdl);
                 row_hits
                     .iter()
-                    .map(|&(qi, freq)| {
-                        let freq = f64::from(freq);
-                        let norm = freq * (K1 + 1.0) / (freq + K1 * (1.0 - B + B * dl / avgdl));
-                        idf[qi] * norm
-                    })
+                    .map(|&(qi, freq)| idf[qi] * norm.saturation(f64::from(freq)))
                     .sum()
             })
             .collect()
@@ -85360,6 +85363,92 @@ mod tests {
             embedder_failure_reason(&status),
             "the model weights are absent"
         );
+    }
+
+    /// Recorded scores from `packset_core::bm25`, with the mean floored at 1.
+    ///
+    /// `alpha` twice beside two empty rows has a raw mean below 1 and a
+    /// length above that floor, so dropping the floor or the saturation
+    /// changes each score. An empty body counts as one token. A zero
+    /// weight on `alpha`, which is in the rows, leaves the score.
+    #[test]
+    fn bm25_from_packset_keeps_a_floored_mean() {
+        let _env_read = crate::test_env_read_lock();
+        let docs: Vec<super::Tokens> = vec![
+            std::sync::Arc::<[String]>::from(vec![String::from("alpha"), String::from("alpha")]),
+            Vec::<String>::new().into(),
+            Vec::<String>::new().into(),
+        ];
+        let query = [(String::from("alpha"), 1.0)];
+        let scores = super::bm25_scores(&docs, &query);
+        assert_eq!(scores.len(), 3);
+        assert!(
+            (scores[0] - 1.052_597_247_134_535_7).abs() < 1e-12,
+            "{scores:?}"
+        );
+        assert_eq!(scores[1], 0.0);
+        assert_eq!(scores[2], 0.0);
+        let dropped = super::bm25_scores(
+            &docs,
+            &[(String::from("alpha"), 1.0), (String::from("alpha"), 0.0)],
+        );
+        assert!((dropped[0] - scores[0]).abs() < 1e-12, "{dropped:?}");
+
+        let raw = "alpha alpha";
+        let end = raw.len();
+        let range = |words| super::SidecarRanges {
+            words,
+            acronyms: (end, end),
+            terms: (end, end),
+        };
+        let sidecar = super::lexical_match_scores_sidecar(
+            raw,
+            &[range((0, end)), range((end, end)), range((end, end))],
+            "alpha",
+        );
+        assert_eq!(sidecar.len(), 3);
+        assert!(
+            (sidecar[0] - 2.564_061_821_197_464e-1).abs() < 1e-12,
+            "{sidecar:?}"
+        );
+        assert_eq!(sidecar[1], 0.0);
+        assert_eq!(sidecar[2], 0.0);
+
+        let words = [
+            crate::word_rank::Doc {
+                id: "a",
+                own: false,
+                title: "",
+                tags: "",
+                body: "alpha alpha",
+            },
+            crate::word_rank::Doc {
+                id: "b",
+                own: false,
+                title: "",
+                tags: "",
+                body: "",
+            },
+            crate::word_rank::Doc {
+                id: "c",
+                own: false,
+                title: "",
+                tags: "",
+                body: "",
+            },
+        ];
+        match crate::word_rank::rank(&words, "alpha") {
+            crate::word_rank::Ranked::Hits(rows) => {
+                assert_eq!(rows.len(), 1, "{rows:?}");
+                assert_eq!(rows[0].index, 0);
+                assert_eq!(rows[0].covered, 1);
+                assert!(
+                    (rows[0].score - 1.100_930_794_196_835_8).abs() < 1e-12,
+                    "{rows:?}"
+                );
+            }
+            other => panic!("expected hits, got {other:?}"),
+        }
     }
 
     /// A failed encode that reports its cause under `reason` names that text
