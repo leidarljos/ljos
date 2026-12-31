@@ -17742,7 +17742,7 @@ const ENCODER_WARM_EVERY: std::time::Duration = std::time::Duration::from_secs(1
 
 /// Whether status says the encoder child is stopped, idle-reaped, or loading.
 ///
-/// packsetd 0.17.4 through 0.20.0 report an idle stop by clearing
+/// packsetd 0.17.4 through 0.21.0 report an idle stop by clearing
 /// `answering` to null, and send none of `running`, `idle_stopped`, or
 /// `state`. Those three are read for a later writer that names its child.
 /// Such a writer is cold on those words even when a stale `answering`
