@@ -624,7 +624,8 @@ config.
 Each of those still runs, with one allow-with-warning line that names
 `cloud-cursor-push` and a `warn` row in the bypass log.
 A write inside the git hooks directory names `writes-seat-file` instead.
-The push that shares user rules runs no hook.
+The push that shares user rules keeps the configured `core.hooksPath`
+intact rather than overriding it on the command line.
 
 The shell guard reads only the line.
 On this machine nothing checks a push that `./ship.sh`, `make`, `npm` or

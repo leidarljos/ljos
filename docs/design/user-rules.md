@@ -69,10 +69,11 @@ An exported `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE`, which a git
 hook or a worktree script sets, is dropped first, so the fetch, the
 merge, the commit and the push never reach the repository that started
 ljos.
-None of those calls runs a hook from the repository, the login's
-`core.hooksPath` or `ljos git-hooks install`, so a sitting gate that
-refuses a commit outside a tracker checkout does not stop the exchange.
-The push runs no hook either.
+Those calls do not override `core.hooksPath` on the command line, so a
+login's git shim or shared hooks path still runs its checks on the
+tracker checkout.
+`ljos`'s own sitting gate already skips a tracker checkout, and the git
+child names the checked seat just as `ljos sync` does.
 The commit is authored and committed as the `user.name` and `user.email`
 git reads for the tracker checkout, from its own config, the login's
 global file or the system file.

@@ -273,15 +273,15 @@ const HOOKS: &[&str] = &[
     "post-index-change",
 ];
 
-/// Hooks in `dir` that append `who NAME` to `marks` and refuse.
-fn refusing_hooks(dir: &Path, marks: &Path, who: &str, names: &[&str]) {
+/// Hooks in `dir` that append `who NAME` to `marks` and exit with `code`.
+fn recording_hooks(dir: &Path, marks: &Path, who: &str, names: &[&str], code: i32) {
     std::fs::create_dir_all(dir).unwrap();
     for name in names {
         let hook = dir.join(name);
         ljos_cli::install_executable(
             &hook,
             format!(
-                "#!/bin/sh\necho '{who} {name}' >> '{}'\nexit 1\n",
+                "#!/bin/sh\necho '{who} {name}' >> '{}'\nexit {code}\n",
                 marks.display()
             ),
         )
@@ -289,11 +289,20 @@ fn refusing_hooks(dir: &Path, marks: &Path, who: &str, names: &[&str]) {
     }
 }
 
-/// The login's global `core.hooksPath` names hooks that refuse and leave
-/// a mark, as a fail-closed sitting gate does. Sharing user rules fetches,
-/// merges, commits and pushes without running any of them.
+fn find_real_git() -> PathBuf {
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = dir.join("git");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("git")
+}
+
+/// Sharing user rules never passes `-c core.hooksPath=...` (which a git
+/// shim refuses) and runs the login's configured global `core.hooksPath`.
 #[test]
-fn the_login_hooks_do_not_run_on_user_rules_git() {
+fn the_login_hooks_run_on_user_rules_git() {
     if tools::halt(tools::Tool::AgeKeygen) {
         return;
     }
@@ -301,7 +310,55 @@ fn the_login_hooks_do_not_run_on_user_rules_git() {
     let (remote, tracker) = s.tracker();
     let marks = s.path("marks");
     let hooks = s.path("login-hooks");
-    refusing_hooks(&hooks, &marks, "login", HOOKS);
+    recording_hooks(&hooks, &marks, "login", HOOKS, 0);
+    s.must(
+        s.dir.path(),
+        &[
+            "config",
+            "--global",
+            "core.hooksPath",
+            hooks.to_str().unwrap(),
+        ],
+    );
+    let shim_dir = s.path("shim-bin");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    let real_git = find_real_git();
+    ljos_cli::install_executable(
+        &shim_dir.join("git"),
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *core.hooksPath*|*core.hookspath*)\n      echo 'git-shim: core.hooksPath must not be overridden' >&2\n      exit 1\n      ;;\n  esac\ndone\nexec '{}' \"$@\"\n",
+            real_git.display()
+        ),
+    )
+    .unwrap();
+    let shim_path = PathBuf::from(format!("{}:{}", shim_dir.display(), path_var()));
+    let out = s.exchange(&tracker, &[("PATH", shim_path.as_path())]);
+    let text = said(&out);
+    assert!(out.status.success(), "{text}");
+    assert_tracker_shared(&s, &tracker, &remote, &text);
+    let ran = std::fs::read_to_string(&marks).unwrap_or_default();
+    assert!(
+        ran.lines().any(|line| line == "login pre-commit"),
+        "expected login pre-commit hook to run:\n{ran}{text}"
+    );
+    assert!(
+        ran.lines().any(|line| line == "login pre-push"),
+        "expected login pre-push hook to run:\n{ran}{text}"
+    );
+}
+
+/// A refusing hook in the login's global `core.hooksPath` is honored and
+/// stops the user-rules exchange rather than being bypassed.
+#[test]
+fn a_refusing_login_hook_stops_user_rules_git() {
+    if tools::halt(tools::Tool::AgeKeygen) {
+        return;
+    }
+    let s = Scratch::new();
+    let (_remote, tracker) = s.tracker();
+    let marks = s.path("marks");
+    let hooks = s.path("login-hooks");
+    recording_hooks(&hooks, &marks, "login", HOOKS, 1);
     s.must(
         s.dir.path(),
         &[
@@ -314,9 +371,11 @@ fn the_login_hooks_do_not_run_on_user_rules_git() {
     let out = s.exchange(&tracker, &[]);
     let text = said(&out);
     let ran = std::fs::read_to_string(&marks).unwrap_or_default();
-    assert!(ran.is_empty(), "a login hook ran:\n{ran}{text}");
-    assert!(out.status.success(), "{text}");
-    assert_tracker_shared(&s, &tracker, &remote, &text);
+    assert!(
+        !out.status.success(),
+        "expected refusing login hook to stop exchange:\n{ran}{text}"
+    );
+    assert!(!ran.is_empty(), "expected a login hook to run:\n{text}");
 }
 
 /// A caller that exports an author, a committer or `EMAIL` does not sign

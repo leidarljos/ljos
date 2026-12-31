@@ -6218,17 +6218,16 @@ fn git_within(
         );
     }
     // A hook or a worktree script exports GIT_DIR, which outranks `-C`.
+    // Keep the configured `core.hooksPath` intact so a git shim that
+    // enforces a shared hooks path can still run.
     let mut cmd = crate::git_at(root);
-    // The login's hooks and ljos's sitting gate run on none of these calls.
-    cmd.args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // The user-rules merge and commit name the tracker checkout's git
-    // config, not whatever the caller exported.
-    crate::git_identity::strip_git_identity(&mut cmd)
-        .map_err(|why| anyhow::anyhow!("sync: user rules: {why}"))?;
+    // config and seat, not whatever identity the caller exported.
+    crate::seat_git_child(&mut cmd).map_err(|why| anyhow::anyhow!("sync: user rules: {why}"))?;
     let limit = crate::open_file_scan_limit(0);
     // SAFETY: the closure runs in the forked child before exec.
     // `close_inherited_files` runs first with a bound computed before `fork`
