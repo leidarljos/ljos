@@ -11,16 +11,23 @@
 //! search waits have to share it. A blocking worker that only watched
 //! [`call_deadline::timeout`] would stay busy after the tool had timed out.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::call_deadline;
 
+type ObservedStamp = Option<(String, String)>;
+
 thread_local! {
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Status cache stamp observed during the outermost [`SearchCall`] for
+    /// one normalized listener base URL: `Some((base, Some((raw, stamp))))`
+    /// when `/v1/status` carried `last_write_ts`, or `Some((base, None))`
+    /// when a 200 `/v1/status` body omitted `last_write_ts`.
+    static STATUS_STAMP: RefCell<Option<(String, ObservedStamp)>> = const { RefCell::new(None) };
     /// The deepest nesting this thread reached since [`forget_deepest`].
     #[cfg(test)]
     static DEEPEST: Cell<u32> = const { Cell::new(0) };
@@ -49,6 +56,7 @@ impl SearchCall {
         DEPTH.with(|depth| {
             if depth.get() == 0 {
                 DEADLINE.with(|cell| cell.set(Some(Instant::now() + call_deadline::timeout())));
+                STATUS_STAMP.with(|cell| *cell.borrow_mut() = None);
             }
             depth.set(depth.get() + 1);
             #[cfg(test)]
@@ -65,9 +73,37 @@ impl Drop for SearchCall {
             depth.set(left);
             if left == 0 {
                 DEADLINE.with(|cell| cell.set(None));
+                STATUS_STAMP.with(|cell| *cell.borrow_mut() = None);
             }
         });
     }
+}
+
+/// Record a `/v1/status` cache stamp observed for `base` during an active
+/// [`SearchCall`]. Calls outside a [`SearchCall`] store nothing so later
+/// calls cannot read a stale stamp.
+pub(crate) fn record_status_stamp(base: &str, stamp: ObservedStamp) {
+    if DEPTH.with(|depth| depth.get() == 0) {
+        return;
+    }
+    let key = base.trim_end_matches('/').to_string();
+    STATUS_STAMP.with(|cell| *cell.borrow_mut() = Some((key, stamp)));
+}
+
+/// Return a `/v1/status` cache stamp already observed for `base` in the
+/// active [`SearchCall`], or `None` when this call has not read status for
+/// `base` yet (or no [`SearchCall`] is active).
+pub(crate) fn status_stamp(base: &str) -> Option<ObservedStamp> {
+    if DEPTH.with(|depth| depth.get() == 0) {
+        return None;
+    }
+    let key = base.trim_end_matches('/');
+    STATUS_STAMP.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(saved, _)| saved == key)
+            .map(|(_, stamp)| stamp.clone())
+    })
 }
 
 /// Time left on this call's deadline, counted from where the outermost
@@ -270,5 +306,40 @@ mod tests {
         assert_eq!(other, (1, true));
         assert_eq!(depth(), 1);
         assert!(armed());
+    }
+
+    #[test]
+    fn a_search_call_keeps_observed_status_stamp_for_its_base_and_clears_on_drop() {
+        let _env_read = crate::test_env_read_lock();
+        let stamp = (
+            "2026-12-30T00:00:00Z".to_string(),
+            "2026-12-30T00:00:00Z:3:1".to_string(),
+        );
+        // Outside a SearchCall, stamps are neither stored nor returned.
+        record_status_stamp("http://127.0.0.1:8761", Some(stamp.clone()));
+        assert_eq!(status_stamp("http://127.0.0.1:8761"), None);
+
+        let outer = SearchCall::enter();
+        record_status_stamp("http://127.0.0.1:8761/", Some(stamp.clone()));
+        assert_eq!(
+            status_stamp("http://127.0.0.1:8761"),
+            Some(Some(stamp.clone()))
+        );
+        assert_eq!(status_stamp("http://127.0.0.1:9999"), None);
+
+        {
+            let _inner = SearchCall::enter();
+            // A 200 status without last_write_ts still records Some(None) so
+            // pack_cache_stamp does not re-poll the listener.
+            record_status_stamp("http://127.0.0.1:8761", None);
+            assert_eq!(status_stamp("http://127.0.0.1:8761"), Some(None));
+        }
+        assert_eq!(status_stamp("http://127.0.0.1:8761"), Some(None));
+
+        drop(outer);
+        assert_eq!(status_stamp("http://127.0.0.1:8761"), None);
+
+        let _next = SearchCall::enter();
+        assert_eq!(status_stamp("http://127.0.0.1:8761"), None);
     }
 }

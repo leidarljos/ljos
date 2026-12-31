@@ -19122,7 +19122,10 @@ enum EncoderPoll {
 fn encoder_poll_once(left: std::time::Duration) -> EncoderPoll {
     let ms = u64::try_from(left.as_millis()).unwrap_or(200).clamp(1, 200);
     let status = with_pack_timeout(ms, || {
-        pack().ok().and_then(|client| client.status(None).ok())
+        let client = pack().ok()?;
+        let status = client.status(None).ok()?;
+        note_status_stamp(client.base(), &status);
+        Some(status)
     });
     let Some(status) = status else {
         return EncoderPoll::Loading;
@@ -19627,7 +19630,9 @@ fn failure_for_print(status: Option<&Value>) -> Option<String> {
 
 fn read_encoder_status() -> Option<Value> {
     let _quiet_retry = pack_link::NoTransientRetry::enter();
-    let status = pack().ok().and_then(|client| client.status(None).ok())?;
+    let client = pack().ok()?;
+    let status = client.status(None).ok()?;
+    note_status_stamp(client.base(), &status);
     forget_encoder_restart(&status);
     note_encoder_status(&status);
     Some(status)
@@ -19707,7 +19712,10 @@ fn wait_for_encoder(bound: std::time::Duration) -> bool {
             return false;
         }
         let status = with_pack_timeout(read_ms, || {
-            pack().ok().and_then(|client| client.status(None).ok())
+            let client = pack().ok()?;
+            let status = client.status(None).ok()?;
+            note_status_stamp(client.base(), &status);
+            Some(status)
         });
         match status {
             Some(status) => {
@@ -19787,11 +19795,12 @@ fn note_encoder_warm() {
 /// cold, and the search goes on as before. This does not start a warm-up.
 fn encoder_is_cold() -> bool {
     with_pack_timeout(500, || {
-        pack()
-            .ok()
-            .and_then(|client| client.status(None).ok())
-            .is_some_and(|status| encoder_cold(&status))
+        let client = pack().ok()?;
+        let status = client.status(None).ok()?;
+        note_status_stamp(client.base(), &status);
+        Some(encoder_cold(&status))
     })
+    .unwrap_or(false)
 }
 
 /// Start one warm-up in the background, at most one per
@@ -20585,6 +20594,7 @@ fn ranks_by_relevance(
     let Some(status) = serde_json::from_str::<Value>(&answer.body).ok() else {
         return false;
     };
+    note_status_stamp(client.base(), &status);
     let ranks = status
         .pointer("/search/ranks")
         .and_then(Value::as_array)
@@ -71387,19 +71397,37 @@ pub fn row_is_raw_tab(line: &str) -> bool {
     line.matches('\t').count() >= 2
 }
 
+/// Extract `(raw_last_write_ts, "{ts}:{live}:{tomb}")` from a `/v1/status`
+/// JSON body, or `None` when the listener omits `last_write_ts`.
+fn status_cache_stamp(st: &Value) -> Option<(String, String)> {
+    let ts = st
+        .get("last_write_ts")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let live = st.get("live").and_then(Value::as_u64).unwrap_or(0);
+    let tomb = st.get("tombstone").and_then(Value::as_u64).unwrap_or(0);
+    Some((ts.to_string(), format!("{ts}:{live}:{tomb}")))
+}
+
+fn note_status_stamp(base: &str, st: &Value) {
+    search_call::record_status_stamp(base, status_cache_stamp(st));
+}
+
 /// Status stamp `(raw_last_write_ts, "{ts}:{live}:{tomb}")` for on-disk pack
 /// caches, or `None` when the listener omits `last_write_ts`.
+///
+/// Inside an active [`SearchCall`], reuses the `/v1/status` response already
+/// observed for the same listener base URL so cache lookup does not issue
+/// extra status roundtrips.
 fn pack_cache_stamp(client: &PacksetClient) -> Option<(String, String)> {
-    client.status(None).ok().and_then(|st| {
-        let ts = st
-            .get("last_write_ts")?
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let live = st.get("live").and_then(Value::as_u64).unwrap_or(0);
-        let tomb = st.get("tombstone").and_then(Value::as_u64).unwrap_or(0);
-        Some((ts.to_string(), format!("{ts}:{live}:{tomb}")))
-    })
+    if let Some(observed) = search_call::status_stamp(client.base()) {
+        return observed;
+    }
+    let st = client.status(None).ok()?;
+    let stamp = status_cache_stamp(&st);
+    search_call::record_status_stamp(client.base(), stamp.clone());
+    stamp
 }
 
 /// Stable short cache key scoping an on-disk pack cache to one listener URL,
@@ -80023,6 +80051,46 @@ mod tests {
         judged(&removed, "rm -rf under a temp working directory");
     }
 
+    /// Resolve a standalone `git` binary that runs with an empty `PATH`,
+    /// skipping wrapper shims that appear earlier on `PATH`.
+    fn find_real_git() -> std::path::PathBuf {
+        let is_real = |candidate: &std::path::Path| -> bool {
+            ljos_test_boot::git_at(candidate)
+                .arg("--version")
+                .env("PATH", "")
+                .output()
+                .ok()
+                .is_some_and(|out| {
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout)
+                            .trim_start()
+                            .starts_with("git version")
+                })
+        };
+        let mut first = None;
+        if let Ok(paths) = which::which_all("git") {
+            for path in paths {
+                if first.is_none() {
+                    first = Some(path.clone());
+                }
+                if is_real(&path) {
+                    return path;
+                }
+            }
+        }
+        for fallback in [
+            "/usr/bin/git",
+            "/usr/local/bin/git",
+            "/opt/homebrew/bin/git",
+        ] {
+            let path = std::path::PathBuf::from(fallback);
+            if path.is_file() && is_real(&path) {
+                return path;
+            }
+        }
+        first.expect("git on PATH")
+    }
+
     /// A shim for `git` and its push, against a bare remote beside `repo`,
     /// with a fake ljos-policyd that refuses a `--force` push the way one
     /// before 0.5 did and warns about a `+refspec` the way a current one
@@ -80043,7 +80111,7 @@ mod tests {
                 &root.path().join("fake/ljos-policyd"),
                 "#!/bin/sh\ncase \"$*\" in\n*push*--force*) printf 'deny\\tgit-force-push\\n'; exit 2;;\n*push*+*) printf 'allow\\twarn\\tgit-force-push\\ta force push rewrites a published branch\\n';;\n*) printf 'allow\\n';;\nesac\n",
             );
-            let real_git = which::which("git").expect("git on PATH");
+            let real_git = find_real_git();
             // git's own directory is /usr/bin on Linux, which also has head,
             // cut, sed and tr, and another prefix on macOS, which does not.
             // A directory with only git in it is that PATH on either
@@ -85514,6 +85582,85 @@ mod tests {
         assert!(
             ranking_now().is_none(),
             "a shed read with nothing stored leaves no ranking"
+        );
+    }
+
+    /// `pack_cache_stamp` reuses a `/v1/status` response already observed
+    /// inside an active `SearchCall`, whether or not `last_write_ts` was
+    /// present, and reads fresh once that `SearchCall` ends.
+    #[test]
+    fn pack_cache_stamp_reuses_status_observed_in_search_call() {
+        let _env_read = crate::test_env_read_lock();
+        let _env = env_guard();
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        clear_forced_ranking();
+        clear_encoder_latest();
+        clear_search_clocks();
+        let home = tempfile::tempdir().unwrap();
+        disarm_wall();
+        tool_bound::disarm();
+
+        let status_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let with_stamp = std::sync::Arc::new(AtomicBool::new(true));
+        let hits_seen = std::sync::Arc::clone(&status_hits);
+        let stamp_flag = std::sync::Arc::clone(&with_stamp);
+        let (url, _) = serve_http(move |req| {
+            let line = req.lines().next().unwrap_or("");
+            let path = line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or(path);
+            if path == "/v1/status" {
+                hits_seen.fetch_add(1, Ordering::SeqCst);
+                if stamp_flag.load(Ordering::SeqCst) {
+                    return (
+                        200,
+                        r#"{"embedder":{"available":true,"answering":true},"last_write_ts":"2026-12-30T00:00:00Z","live":4,"tombstone":1}"#.to_string(),
+                    );
+                }
+                return (200, WARM_STATUS.to_string());
+            }
+            (200, "{}".to_string())
+        });
+        cold_pack_env(home.path(), &url);
+        let client = pack().expect("pack client");
+
+        {
+            let _call = SearchCall::enter();
+            assert!(read_encoder_status().is_some());
+            assert_eq!(status_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                pack_cache_stamp(&client),
+                Some((
+                    "2026-12-30T00:00:00Z".to_string(),
+                    "2026-12-30T00:00:00Z:4:1".to_string(),
+                ))
+            );
+            assert_eq!(
+                status_hits.load(Ordering::SeqCst),
+                1,
+                "pack_cache_stamp must reuse the status already observed in SearchCall"
+            );
+            assert!(pack_cache_stamp(&client).is_some());
+            assert_eq!(status_hits.load(Ordering::SeqCst), 1);
+        }
+
+        with_stamp.store(false, Ordering::SeqCst);
+        {
+            let _call = SearchCall::enter();
+            assert!(read_encoder_status().is_some());
+            assert_eq!(status_hits.load(Ordering::SeqCst), 2);
+            assert_eq!(pack_cache_stamp(&client), None);
+            assert_eq!(
+                status_hits.load(Ordering::SeqCst),
+                2,
+                "a 200 status without last_write_ts must still suppress re-polling"
+            );
+        }
+
+        assert_eq!(pack_cache_stamp(&client), None);
+        assert_eq!(
+            status_hits.load(Ordering::SeqCst),
+            3,
+            "outside SearchCall, pack_cache_stamp reads status fresh"
         );
     }
 
@@ -122854,6 +123001,9 @@ lesson, due yesterday, seat ada
     #[test]
     fn a_loading_page_names_word_matches_only_when_it_shows_rows() {
         let _env_read = crate::test_env_read_lock();
+        let _guard = env_guard();
+        let _off = HoldEnv::set(&[("PACKSET_URL", "off")]);
+        clear_encoder_latest();
         let loading = Ranking {
             mode: "lexical",
             reason: ENCODER_LOADING_REASON,
@@ -122885,8 +123035,6 @@ lesson, due yesterday, seat ada
             word_match_while_loading(Some(&active)),
             "These are word matches; the encoder is loading."
         );
-        let _guard = env_guard();
-        let _off = HoldEnv::set(&[("PACKSET_URL", "off")]);
         let empty = search_rank_line(&loading, &[]);
         assert!(
             empty.starts_with("The encoder is loading, so rerun `")

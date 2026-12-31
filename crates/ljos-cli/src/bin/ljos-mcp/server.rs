@@ -2798,6 +2798,7 @@ impl LjosServer {
             // A worker thread serves many calls. A failed encode an earlier
             // call noted must not answer this call's shed status read.
             ljos_cli::clear_encoder_latest();
+            let _call = ljos_cli::SearchCall::enter();
             let min_score = match args.min_score {
                 None => ljos_cli::word_rank::DEFAULT_MIN_SCORE,
                 Some(score) if score.is_finite() && score >= 0.0 => score,
