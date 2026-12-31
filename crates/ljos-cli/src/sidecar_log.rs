@@ -1184,10 +1184,10 @@ fn open_sidecar_recovering_stale_lock(
     }
 }
 
-/// Delete `lock_key` only when its payload is `<pid>\n` and that pid is
-/// gone (`kill(pid, 0)` returns `ESRCH`). A live pid, `EPERM` (the pid
-/// exists and belongs to someone else), and an empty or corrupt payload
-/// are left in place.
+/// Delete `lock_key` only when its payload is `<pid>\n` and that pid no
+/// longer runs: the kernel does not know it, or it names a killed process
+/// that nobody collected. A live pid, a pid of another user, and an empty
+/// or corrupt payload are left in place.
 fn clear_dead_pid_lock(store: &PackStore, lock_key: &str) -> bool {
     let Ok(Some(bytes)) = store.get(lock_key) else {
         return false;
@@ -1198,32 +1198,22 @@ fn clear_dead_pid_lock(store: &PackStore, lock_key: &str) -> bool {
     let Some(pid) = pack_writer::canonical_pid(text) else {
         return false;
     };
-    #[cfg(unix)]
-    {
-        // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
-        let rc = unsafe { libc::kill(pid, 0) };
-        if rc == 0 {
-            return false;
-        }
-        let err = std::io::Error::last_os_error();
-        // `EPERM` means the pid is alive. Only `ESRCH` is a dead pid.
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            // A publisher holds the tree lock too. If the owners disagree,
-            // preserve both records. Removing the nested lock first lets
-            // recovery resume safely after another interruption.
-            match store.get(PUBLISH_LOCK) {
-                Ok(None) => {}
-                Ok(Some(publisher)) if publisher == bytes => {
-                    if store.delete(PUBLISH_LOCK).is_err() {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-            return store.delete(lock_key).is_ok();
-        }
+    if u32::try_from(pid).is_ok_and(crate::proc_tree::running) {
+        return false;
     }
-    false
+    // A publisher holds the tree lock too. If the owners disagree,
+    // preserve both records. Removing the nested lock first lets
+    // recovery resume safely after another interruption.
+    match store.get(PUBLISH_LOCK) {
+        Ok(None) => {}
+        Ok(Some(publisher)) if publisher == bytes => {
+            if store.delete(PUBLISH_LOCK).is_err() {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    store.delete(lock_key).is_ok()
 }
 
 /// Seal the RFC 9162 sidecar, sign a C2SP checkpoint, compact when needed,

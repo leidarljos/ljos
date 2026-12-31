@@ -17,7 +17,8 @@ pub enum PackWriter {
         /// Recorded process identifier.
         pid: i32,
     },
-    /// No such PID exists in this caller's namespace.
+    /// No process with this PID runs in this caller's namespace: the kernel
+    /// knows none, or the one it knows was killed and nobody collected it.
     AbsentLocally {
         /// Recorded process identifier.
         pid: i32,
@@ -115,19 +116,16 @@ fn read_owner(path: &Path, lock: &fs::Metadata, uid: u32) -> Option<PackWriter> 
         .read_to_string(&mut payload)
         .ok()?;
     let pid = pack_pid(&payload)?;
-    // SAFETY: signal zero tests existence without delivering a signal.
-    if unsafe { libc::kill(pid, 0) } == 0 {
+    // A killed writer that nobody has collected still answers a signal. It
+    // holds no file any more, so it is as absent as one the kernel forgot.
+    if crate::proc_tree::running(u32::try_from(pid).ok()?) {
         return Some(PackWriter::Present { pid });
     }
-    match std::io::Error::last_os_error().raw_os_error()? {
-        libc::EPERM => Some(PackWriter::Present { pid }),
-        libc::ESRCH => Some(PackWriter::AbsentLocally {
-            pid,
-            device: opened.dev(),
-            inode: opened.ino(),
-        }),
-        _ => None,
-    }
+    Some(PackWriter::AbsentLocally {
+        pid,
+        device: opened.dev(),
+        inode: opened.ino(),
+    })
 }
 
 /// Check the library's PID file only while holding the same advisory lock
@@ -387,6 +385,36 @@ mod tests {
         assert_eq!(fs::read_to_string(&lock).unwrap(), record);
         assert_eq!(lock.metadata().unwrap().ino(), meta.ino());
         assert!(!trusted(&meta, meta.uid().wrapping_add(1)));
+    }
+
+    #[test]
+    fn a_killed_writer_that_nobody_collected_is_absent() {
+        let _env = crate::test_env_read_lock();
+        let (root, lock) = fixture();
+        let mut writer = crate::program("sleep").unwrap().arg("60").spawn().unwrap();
+        let pid = i32::try_from(writer.id()).unwrap();
+        crate::write_file(&lock, format!("{pid}\n")).unwrap();
+        let held = Some(PackWriter::Present { pid });
+        assert_eq!(inspect(root.path()), held);
+        writer.kill().unwrap();
+        // Nothing waits for the writer here, so it stays a zombie.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while inspect(root.path()) == held {
+            assert!(
+                std::time::Instant::now() < until,
+                "a killed writer still holds the pack"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let meta = lock.metadata().unwrap();
+        let left = PackWriter::AbsentLocally {
+            pid,
+            device: meta.dev(),
+            inode: meta.ino(),
+        };
+        assert_eq!(inspect(root.path()), Some(left));
+        writer.wait().unwrap();
+        assert_eq!(inspect(root.path()), Some(left));
     }
 
     #[test]
