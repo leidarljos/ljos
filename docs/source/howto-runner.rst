@@ -101,9 +101,9 @@ A line that is not JSON, an unknown method, a missing tracker, a missing seat, o
 The ``env`` is empty on
 purpose. The server does not take the seat from the client that connects.
 Set ``LJOS_SEAT`` in that entry's ``env``, or a ``seat=`` line in
-``~/.config/ljos/env``, or a row in ``~/.config/ljos/seats.toml`` for reads; writes on a shared ljos mcp server still take ``seat`` in the tool arguments or a stamped runner session.
+``~/.config/ljos/env``, or a row in ``~/.config/ljos/seats.toml`` for reads; writes on a shared ljos mcp server still take ``seat`` in the tool arguments or an assigned runner session.
 A shell the runner opens finds its seat through ``LJOS_SEAT`` when that is set.
-The process tree is not a seat. With ``LJOS_SEAT`` unset, Claude Code, Codex and Cursor each take a seat from the session id the runner stamps.
+The process tree is not a seat. With ``LJOS_SEAT`` unset, Claude Code, Codex and Cursor each take a seat from the session id the runner assigns.
 Two sessions are ``claude-`` and a short id, not one shared ``claude``.
 Mail from one names that session, so the other can answer it.
 Search and recall keep the runner's lessons together. The bare runner name is the family, and every session of that runner reads it.
@@ -162,7 +162,7 @@ which prints them. Until the name is in the file,
 
 ``--dry-run`` reports what would be written. The name ``runner`` in the example
 is not a program. Until that program is on ``PATH``, the mcp line is
-``no`` and says ``runner is not on PATH and must be installed, so run `ljos onboard --harness runner-with-a-command`.``
+``no`` and says :literal:`runner is not on PATH and must be installed, so run \`ljos onboard --harness runner-with-a-command\`.`
 That is the command to run after the program is installed, and this
 command exits 1. The skill line can still be ``ok``.
 The example file also passes ``XDG_RUNTIME_DIR`` for a runner that rebuilds its
@@ -204,8 +204,6 @@ Seat a shell-only agent
 Example Host runs shell commands on a Linux box. It is not an MCP runner and
 it has no command hook, so the env file names its seat.
 
-.. BEGIN ljos-sample shell-hook
-
 .. code:: console
 
    $ ljos onboard --harness example-host --skills ~/.example-host/skills
@@ -216,8 +214,6 @@ it has no command hook, so the env file names its seat.
    label prompt-origin: not stored as the person's words (parent process is `bash`,
    not a known runner)
    $ ljos policy -- git push --force
-
-.. END ljos-sample shell-hook
 
 The label is the shell that ran the pipe. Bash is not a known runner, so the prompt is not stored as the person's words.
 ``--skills DIR`` writes the protocol there. ``ljos onboard --harness shell --skills DIR``
@@ -235,7 +231,7 @@ Give an agent the protocol without a runner
    $ ljos protocol --full > instructions.md
 
 The text is plain markdown: which store answers which question, the order
-of verbs before, during and after the work, and the refusals worth knowing.
+of verbs before, during and after the work, and common refusals.
 Put it where the agent reads its instructions.
 
 Show the seat in the status bar

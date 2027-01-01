@@ -18,7 +18,7 @@ signer. Create one only when the file is absent:
    $ test -f ~/.config/deedar/host.key || { mkdir -p ~/.config/deedar && head -c 32 /dev/urandom > ~/.config/deedar/host.key && chmod 600 ~/.config/deedar/host.key; }
    $ export DEEDAR_HOST_SIGNING_KEY=~/.config/deedar/host.key
    $ ljos doctor --all | grep 'signing key'
-   ok  signing key    /home/you/.config/deedar/host.key, the signing key for deeds
+   ok  signing key /home/you/.config/deedar/host.key, the signing key for deeds
 
 ``handover`` then signs the manifest and the log head with the host key.
 Ballot keys are used only for votes. Write the bag, then the other seat
@@ -39,8 +39,6 @@ scratch stores; ``scripts/herd.sh`` is the concurrent contention check.
 Receive from the same sender again
 ==================================
 
-.. BEGIN ljos-sample receive-empty
-
 .. code:: console
 
    $ ljos receive /tmp/bag --keep ~/.local/share/ljos/peer.head
@@ -54,12 +52,10 @@ Receive from the same sender again
    (accepted)
    0 atoms enclosed, 0 trust rows
 
-.. END ljos-sample receive-empty
-
 The sample is a bag with no deeds.
 ``--keep`` writes the head of the log the bag carried, once a bag has one. Tell the sender its
 ``size``; ``handover --since-size`` puts the bridge from that size into the
 bag. ``--since`` then needs the bridge to start at the head you kept and end
 at the one in the bag, so a sender who rewrote the log in between fails the
-check. A bridge alone proves nothing, because the sender picks both of its
+check. A bridge alone verifies nothing; the sender picks both of its
 ends. This needs deedar with ``check --keep``.

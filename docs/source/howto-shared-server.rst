@@ -14,7 +14,7 @@ It speaks Streamable HTTP, and a token keeps other users of the machine out.
 Write the token
 ===============
 
-The server reads its token from a file that only you can read.
+The server reads its token from a mode-0600 file.
 It refuses to start when others can.
 
 .. code:: console
@@ -117,7 +117,7 @@ Export ``LJOS_MCP_TOKEN`` where your login shell sets its environment:
    }
 
 Open a new window of the runner to use the entry.
-``ljos onboard`` still sets up the hooks and the skill, and leaves an entry that names an address as it is.
+``ljos onboard`` still sets up the hooks and the skill, and leaves an entry naming an address as it is.
 
 Name the seat on a write
 ========================

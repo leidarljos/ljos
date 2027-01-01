@@ -98,14 +98,14 @@ With neither binary the command errors. When the model crate is on
 loop runs the model settle and a second tracker settle, and that page is
 printed when it contains ``social power``. Above that settle, ``consensus`` prints what every
 named ballot decides, a persona ballot and a ``judge:`` ballot included,
-or why it decides nothing. This is what the push check reads. With one
+or why it decides nothing. The push check reads that verdict. With one
 active seat in ``vissue.toml``, that seat decides the push only when its
-single ballot is a go; ``revise``, ``reject``, ``block`` and ``hold`` do not settle the push, so it warns and runs. This
-is solo mode. The settle below is advice and decides no push.
+single ballot is a go; ``revise``, ``reject``, ``block`` and ``hold`` do not settle the push, so it warns and runs. That single-seat configuration
+is solo mode. The weighted settle underneath is advice and decides no push.
 When trust rows exist, the standing beside the settle names the voters on
 this issue; the other names in the rows are counted, and ``--json`` lists
 them.
-``consensus ID --json`` prints one JSON document, and nothing else on
+``consensus ID --json`` prints only one JSON document on
 stdout. The push cite stays at the top level under ``push_cite``, with the
 keys it already uses (``issue``, ``pusher``, ``stands``, and ``choice`` with
 ``counted``, or ``refusal``). The model crate's settle is under ``settle``.

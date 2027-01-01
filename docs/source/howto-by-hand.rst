@@ -46,7 +46,7 @@ Check
 =====
 
 ``ljos doctor`` stops printing the ``tickets`` and ``deeds`` rows once both exist.
-Filing a ticket proves the tracker:
+Filing a ticket verifies the tracker:
 
 .. code:: console
 

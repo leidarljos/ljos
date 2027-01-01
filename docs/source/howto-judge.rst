@@ -13,7 +13,7 @@ The prompt hook makes three judgments locally. A cross-encoder picks
 the claims that bear on the prompt. Two phrase lists spot a correction
 and a choice put to the agent. Jev, TypeSafe's decision model, can
 answer all three in one call, and a fourth route, ``review``, weighs a
-due claim. It stays off unless the machine turns it on, because the
+due claim. It stays off unless the machine turns it on; the
 call sends the prompt and up to ten candidate claims off the machine,
 without anything shaped like a credential. When the judge does not
 answer, the hook keeps to the local search and the phrase lists. A

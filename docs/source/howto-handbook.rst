@@ -29,9 +29,9 @@ an unmarked item stays out whatever its text says.
   without ``--tree``. The id shows as ``external dependency``. The text is read
   as the screen below reads it, so a look-alike hyphen or dash, a zero-width
   mark, a full-width letter and one layer of percent, HTML, ``\u`` or
-  quoted-printable escape do not hide an id.
-  Org emphasis marks around the id, a line break next to its hyphen and an
-  underscore for the hyphen do not hide it either, and an id with a suffix
+  quoted-printable escape do not obscure an id.
+  Org emphasis marks around the id, a line break next to its hyphen and a
+  ``_`` for the hyphen do not mask it either, and an id with a suffix
   (``kiln-quiet-followup``, ``kiln-quiet_2``) is still that id. A token is also
   replaced when it is the name of a project the tracker or the router knows,
   a hyphen, and exactly ``id_length`` characters from ``0-9`` and ``a-z`` (4, or
@@ -50,7 +50,7 @@ an unmarked item stays out whatever its text says.
   the ``#+title``, read from the same header.
 
 The default is private everywhere. ``--public`` also records the project, from
-``-p`` or from the checkout, because the handbook is limited to one project.
+``-p`` or from the checkout; the handbook is limited to one project.
 Marking is the person's to give, so a runner cannot: ``remember --public``,
 ``prefer --public``, ``rule --public`` and ``memories review --public`` each exit 1
 under a runner and write nothing.
@@ -73,16 +73,14 @@ backslash in front, and so does a zero-width or fullwidth lookalike of one.
 Tracker bookkeeping is left out, and the page does not name who noted, claimed
 or finished a ticket. A state change has the form ``State "DONE" from "TODO"``.
 A clock line is ``CLOCK:`` followed by an org time. A noted, claimed or finished
-line names one seat and nothing else. A sentence that only begins with those
+line names one seat alone. A sentence that only begins with those
 words is kept.
 
 The title is the fixed text ``Project handbook``. ``--title`` replaces it, and a
 title that reads as private refuses the export. A heading comes from a marked
 item or from a fixed word, never from an unmarked ticket, lesson or workflow.
 
-.. BEGIN ljos-sample handbook
-
-.. code:: console
+::
 
    $ ljos handbook --project kiln --tree kiln-a --title "Kiln release notes" --out -
    #+title: Kiln release notes
@@ -114,8 +112,6 @@ item or from a fixed word, never from an unmarked ticket, lesson or workflow.
    * Workflows
    ** Release train
    - [[file:release.org][release.org]]
-
-.. END ljos-sample handbook
 
 Policies are the marked preferences and command rules of the project.
 
@@ -156,8 +152,7 @@ no file and no output, prints one line for each refused item, and exits 1:
    handbook: nothing was written, because 1 marked item is not public-safe
 
 Each line names the kind and the id of the item and one class: ``term``,
-``seat``, ``path``, ``secret``, ``address``, ``email``, ``org-markup`` or
-``character``. The text that
+``seat``, ``path``, ``secret``, ``address``, ``email``, ``org-markup`` or ``character``. The text that
 matched is never printed. An id that reads as private is shown as
 ``id withheld``. Nothing is redacted, and an existing ``--out`` file is left as
 it was. Reword or unmark the item and run the command again. The export does
@@ -176,8 +171,8 @@ directly from one canonical copy of the text. Their context checks distinguish
 a version such as ``3.12.3`` or a number such as ``139.1`` from an address. This
 is the same canonical reading that ``ljos workflow render`` uses. One layer of
 percent, HTML (numeric and named),
-``\u``, ``\x`` and quoted-printable escapes is decoded. The decoded text is
-put through NFKD, zero-width and bidi controls are removed, every Unicode line
+``\u``, ``\x`` and quoted-printable escapes is decoded. The decoded text is put
+through NFKD, zero-width and bidi controls are removed, every Unicode line
 break is read as a line break and every space separator as a space. The screen
 scans each line, and then lines joined across an ordinary wrap for paths,
 email addresses, secrets and terms. It does not join an escape such as ``%2``
@@ -186,10 +181,10 @@ on one line and ``F`` on the next.
 The public character set is the backstop for odd characters. A character
 outside it, written or decoded from an escape, is refused as ``character``,
 with no placeholder. The set is printable ASCII, the line break, and the
-non-ASCII characters used by these docs: ``·``, ``é``, ``ð``, ``ó``, ``ʼ``,
-``…`` and ``−``. A base letter with combining marks counts as the letter it
-composes to. ``ljos workflow render`` calls the same classifier and therefore
-refuses the same text.
+non-ASCII characters used by these docs: ``·``, ``é``, ``ð``, ``ó``, ``ʼ``, ``…`` and
+``−``. A base letter with combining marks counts as the letter it composes to.
+``ljos workflow render`` calls the same classifier and therefore refuses the
+same text.
 
 A credential is refused when a name such as ``token``, ``secret``, ``password``,
 ``api_key`` or ``Authorization`` is followed by ``=`` or ``:``, with any spaces
@@ -226,16 +221,16 @@ and folders ljos names for itself are not private. Banned product and vendor
 terms are refused in any case and with any spacing. The words of ljos itself,
 such as ``seat``, ``hook`` and ``mcp``, are refused because the page is public.
 
-One range test decides a non-public address: loopback, unspecified,
+One range test classifies a non-public address: loopback, unspecified,
 private IPv4, link-local IPv4, IPv6 link-local ``fe80::/10``, unique local
 ``fc00::/7``, site-local ``fec0::/10``, multicast, the documentation ranges
 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 and ``2001:db8::/32``,
 benchmarking, carrier-grade NAT ``100.64.0.0/10``, and the IPv4-mapped or
 IPv4-compatible form of any of those. A zone suffix after ``%`` does
-not hide the address. Letter case does not change the parse.
+not mask the address. Letter case does not change the parse.
 The screen reads every run of hex digits, colons and dots, cuts it at every
 start and every end, and asks the standard IPv4 and IPv6 parsers about each
-piece. No character before or after a literal hides it, so ``10.0.0.1x``,
+piece. No character before or after a literal masks it, so ``10.0.0.1x``,
 ``a10.0.0.1``, ``1.10.0.0.5``, ``fd00::1234abc``, ``a.fe80::1``, ``crate::fd00::1``
 and ``add.fe80::1%eth0`` are refused. A piece is at most 45 characters, the
 longest address the parsers read, so a run of any length is read piece by
@@ -279,7 +274,7 @@ bytes left, or a bare integer,
 is an address only beside an address word, a port, ``//`` or ``@``, as in
 ``ip 10.1``, ``ping 167772161`` or ``127.1 host``. The address word, ``//`` and ``@``
 may come before or after the number, so ``10.1@`` and ``10.1//`` are refused.
-A letter directly before a private dotted quad does not hide it, so
+A letter directly before a private dotted quad does not mask it, so
 ``x10.0.0.1`` is refused. A leading zero does not make it an address,
 so ``10.05``, ``10.00`` and ``Ubuntu 10.04 LTS`` stay. A number may start after
 a dot that follows a letter, so ``e.g.10.0.0.1`` is refused.
@@ -287,8 +282,7 @@ Addresses are
 found within one line. An address broken across lines on purpose is not
 caught. An email address is refused, and so is one written with the at sign
 spelled out in words, brackets or parentheses.
-``GitHub`` is a forge name, not a vendor of models or agent tools, and it
-stays.
+``GitHub`` is a forge name and stays allowed.
 
 Org syntax that would run or export something is refused whole: a ``#+``
 keyword line other than a block that only shows text, a macro, a ``shell:`` or
@@ -301,7 +295,7 @@ or ``login is admin / hunter2``, or a bare ``db password abc``, is not detected.
 Mark only what you would publish.
 
 An error names the flag and never repeats the value you passed, such as a
-``--date`` text, a ticket id or a file path. There is no allow list for words
+``--date`` text, a ticket id or a file path. No allow list exists for words
 or for email addresses, and no flag keeps a private pattern: the same checks
 run on every export.
 

@@ -34,7 +34,7 @@ It does not print the command.
 A hook that fails before a verdict allows the call and prints one line, ``ljos hook: ...; the call is allowed``, and tells you to run ``ljos doctor``.
 A text past 1000 characters is refused by ``ljos remember`` with one line that says to pass a shorter text.
 
-ljos keeps two checks of its own, because only ljos knows the tracker and the sitting:
+ljos keeps two checks of its own; only ljos knows the tracker and the sitting:
 
 - ljos warns on a hand edit of the tracker's files, from a command or a
   file tool. Use ``ljos file``, ``ljos note``, ``ljos vote`` and ``ljos finish``.
@@ -60,8 +60,8 @@ The first rewrite runs a command through ``uv run``.
 
 The new line runs only when the guard has no warning on it. The terminal harness, the command harness, the build harness and
 the editor harness's ``preToolUse`` take it through the hook's updated input. Other runners run the old line,
-with a warning that names the new command. ``ljos policy -- COMMAND``
-prints the answer without running anything, so you can see a rewrite before an agent meets it.
+with a warning naming the new command. ``ljos policy -- COMMAND``
+prints the answer without running anything, exposing a rewrite before an agent meets it.
 
 Each swap also shows a note naming both commands and leaves a row in
 ``$XDG_DATA_HOME/ljos/rewrite.jsonl``. Set ``rewrite = false`` in a repository's
@@ -75,7 +75,7 @@ policyd answers a command it warns about with ``allow``, the rule and one warnin
 The warning is a label.
 ljos stops nothing on it.
 
-ljos adds a label of its own the same way.
+ljos adds its own label the same way.
 A command that deletes or moves a tree holding your key directory, such as ``rm -rf /``, ``rm -rf ~`` or ``shutil.rmtree(os.path.expanduser('~'))``, runs with ``uproots-person-key``.
 Its warning names the tree and the key directory, and the bypass log keeps the label beside policyd's.
 A command that changes the key directory, a file in it or the directory above it, such as ``rm -rf ~/.config``, runs with ``changes-person-key``.
@@ -119,7 +119,7 @@ Those labels are ``uproots-person-key``, ``changes-person-key``, ``changes-kept-
 
 ``policyd_config`` is read from the user's ``ljos.toml`` and then the seat's, at the top of the file or under ``[gates]``.
 The seat's file wins, and ``policyd_config = ""`` there names none.
-A relative path is from the directory of the file that names it.
+A relative path is from the directory of the file naming it.
 A repository's ``ljos.toml``, ``.ljos/gates.toml`` and ``LJOS_CONFIG`` do not name it, since a runner can write them.
 
 A check that fails open still allows.
@@ -148,7 +148,7 @@ On a protected branch each warns on the same consensus as an ordinary push, and 
 
 With one active seat in ``vissue.toml``, that seat settles a protected push only on a go.
 ``revise``, ``reject``, ``block`` and ``hold`` leave that push unsettled.
-This is solo mode.
+That single-seat configuration is solo mode.
 With two or more names, or an empty roster, the push warns until the names reach a settled consensus.
 The default ``quorum`` is 2.
 A user or seat layer can set another number.

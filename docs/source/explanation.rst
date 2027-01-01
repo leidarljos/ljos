@@ -1,11 +1,12 @@
-.. [[[cog import ljos_version as v; v.lines("", ":description: This page describes ljos {version}.", ":cover: https://leidarljos.github.io/ljos/_static/og.png", "", "This page describes ljos {version}.", "")]]]
-
 :description: This page describes ljos 1.4.0.
 :cover: https://leidarljos.github.io/ljos/_static/og.png
 
-This page describes ljos 1.4.0.
+===========
+Explanation
+===========
 
-.. [[[end]]]
+
+This page describes ljos 1.4.0.
 
 One seat over the habitats
 ==========================
@@ -17,7 +18,7 @@ store's command line to read or write it.
 
 The aim is plain. Several agents work on one project, and they should reach agreement and
 work things out between them. They need a place to say what the work is, who holds it, and
-what each of them thinks. They also need something underneath that stops a dangerous command
+each seat's position. They also need something underneath that stops a dangerous command
 before it runs. The first is the seat. The second is ``ljos-policyd``.
 
 ====================== ======================================================== ============================================== ============================= ==================================================== ===========================
@@ -34,7 +35,7 @@ consensus              the weighting that settles a vote                        
 
 The claim graph shows itself least, by design. It answers one question while work runs: is
 anyone already on this ticket, here, now? ``ljos sitting`` takes the ticket's node before the command
-returns. A second sitting on the same ticket learns who has the ticket. ``ljos finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via ``ljos finish ID --close`` (or MCP ``ljos_finish`` with ``close: true``) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets ``double_check``. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. With ``--close`` on a ticket that is not a checklist heading and a status of ``done`` or ``cancelled``, that close completes
+returns. A second sitting on the same ticket learns who has the ticket. ``ljos finish`` ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via ``ljos finish ID --close`` (or MCP ``ljos_finish`` with ``close: true``) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus has too few ballots. That close gets ``double_check``. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. With ``--close`` on a ticket that is not a checklist heading and a status of ``done`` or ``cancelled``, that close completes
 the node and closes the ticket. With ``failed`` on a ticket that is not a checklist heading, ``--close`` still hands the node back. A reboot clears the store, and a lease never outlives its holder.
 
 A deed accession is the one identifier the writable stores share. The tracker cites it on a
@@ -44,7 +45,7 @@ The contracts
 =============
 
 - Citing a deed names it. The bytes stay in deedar.
-- A finish of a ticket this sitting claimed, other than a checklist heading, ends the sitting. A ``checklist`` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Close the ticket with ``ljos finish ID --close`` (or ``ljos_finish`` with ``close: true``) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets ``double_check``. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
+- A finish of a ticket this sitting claimed, other than a checklist heading, ends the sitting. A ``checklist`` heading with no recorded signoff step is ticked done, and the claim on its parent stays. Close the ticket with ``ljos finish ID --close`` (or ``ljos_finish`` with ``close: true``) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus has too few ballots. That close gets ``double_check``. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
 - A plain finish ticks a ``checklist`` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading stays open until closed after its checks pass via ``ljos finish ID --close`` or ``ljos_finish`` with ``close: true``.
 - Cards are read-only. The seat writes to the pack, and a person writes the cards.
 - A tool that fails is a store refusing or down, and it says which. It is never an empty answer.
@@ -57,13 +58,13 @@ Before an agent's shell command runs, the runner's hook hands it to ``ljos hook`
 asks ``ljos-policyd`` and relays the answer. policyd is the one place that says whether a
 command is dangerous. It is the trusted part. ljos is not. By default neither stops the
 command: the answer is a label and a warning line, and the command runs.
-``block-on-warning`` does not block. It warns with the rule's label.
+block-on-warning does not block. It warns with the rule's label.
 A cloud seat's push rule, below, is the one exception.
 
 An earlier ljos ran nine checks of its own before it asked policyd. Each check came from a
 real incident, and each one refused work it should not have. A parser cannot stop a hostile
 process of the same user, and it can refuse a harmless command. So 0.35.0 drops those checks.
-Two remain, because only ljos knows the tracker and the sitting. They are described below.
+Two remain; only ljos knows the tracker and the sitting. They are described below.
 
 Three answers
 -------------
@@ -103,20 +104,20 @@ policyd warns on a token on the command line. A remote URL that carries a token 
 line, so the warning is the same. The line is kept in shell history, and the token is visible
 in the process list.
 
-Push with a credential through GIT_ASKPASS or a git credential helper, never with a token in the URL or argv.
+Push with a credential through GIT\ :sub:`ASKPASS` or a git credential helper, never with a token in the URL or argv.
 
-``GIT_ASKPASS`` names a program. Git runs that program and reads the password from its standard
+GIT\ :sub:`ASKPASS` names a program. Git runs that program and reads the password from its standard
 output. The program prints the token alone. Git passes its prompt as the program's only
-argument. ``/path/to/askpass`` and ``REF`` are placeholders.
+argument. /path/to/askpass and REF are placeholders.
 
 .. code:: console
 
    $ GIT_ASKPASS=/path/to/askpass git push origin REF
 
 A git credential helper is a program git runs when it needs a password. Git passes the
-argument ``get``. The helper prints two lines. The first line is ``username=USER``. The second line
-is ``password=`` with the token immediately after the equals sign. The helper reads the token
-from a file. The git command names the helper. ``/path/to/helper``, ``USER`` and ``REF`` are placeholders.
+argument get. The helper prints two lines. The first line is username=USER. The second line
+is password= with the token immediately after the equals sign. The helper reads the token
+from a file. The git command names the helper. /path/to/helper, USER and REF are placeholders.
 
 .. code:: console
 
@@ -133,7 +134,7 @@ the new command, separated by tabs. Its first rewrite runs the command through `
 
 The new command runs only when the guard has no warning on it. The terminal harness, the command harness, the build harness and
 the editor harness's ``preToolUse`` accept an updated command from the hook, and ljos hands the new line back
-through that field. A runner without that field runs the old line, with a warning that names the
+through that field. A runner without that field runs the old line, with a warning naming the
 new command. policyd writes a log of what it warns on.
 
 Each swap also shows a note naming both commands and keeps a row in
@@ -187,7 +188,7 @@ The seat is the name an agent works under. ``LJOS_SEAT`` sets it, and so does a 
 in ``~/.config/ljos/env`` or a row in ``~/.config/ljos/seats.toml``. ``ljos-mcp`` does not take
 the seat from the client that connected. A read with none of those set looks at every seat.
 A write uses the login name, or a short stable name when that login is missing, and the first such write says to set ``LJOS_SEAT``.
-An MCP write on a shared server needs the ``seat`` argument when that session has no stamped seat of its own.
+An MCP write on a shared server needs the ``seat`` argument when that session has no assigned seat of its own.
 The call is refused in one line, and the write is not stored under a guessed seat. A read still runs.
 ``ljos seat`` prints the seat, the holder, and where each name came from. When that source is the most recent write on this machine, it names ``export LJOS_SEAT=NAME``.
 
@@ -210,11 +211,11 @@ from a seat it does not list is refused.
   A user or seat layer can set another number.
   A repository layer can raise it.
 - A grant with ``push=own`` lets one named seat push protected branches on tickets it filed or has claimed; legacy ``close=`` rows remain parseable.
-- A ``checklist`` heading with no recorded signoff step is ticked done. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via ``ljos finish ID --close`` (or ``ljos_finish`` with ``close: true``) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets ``double_check``. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
+- A ``checklist`` heading with no recorded signoff step is ticked done. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via ``ljos finish ID --close`` (or ``ljos_finish`` with ``close: true``) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus has too few ballots. That close gets ``double_check``. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close.
 
 A push grant is made with ``ljos seat grant SEAT push=own --quote "..." --at ISO --via RECORDER``. The
 row lives in ``vissue.toml``. It holds the quote, the time, the recorder and the tracker commit. A
-grant edited in by hand is ignored, because only the command writes the commit that backs the row.
+grant edited in by hand is ignored; only the command writes the commit that backs the row.
 A seat cannot grant itself ``push=own``. A seat may record a named-ticket push grant for itself. Every push that uses the grant cites the record, so that push can be
 traced to the words that allowed it.
 
@@ -330,7 +331,7 @@ were the only rows, the command prints ``Nothing relevant was found.`` No match-
 ``ljos search`` also reads the tracker. A ticket is included when its title, body or notes cover the query. A title that shares only one common word with a longer query is left out. A distinctive word, or two shared words, still matches. The notes band needs every query term in one body, one logbook entry, or one drawer, or in the title plus that unit. Words scattered across separate notes are not a notes match. A notes-band ticket from another seat ranks behind this seat's rows and behind a memory or a title match. An exact or near title leads and is ordered by project only, while the encoder is loading and after it has answered, so the equal-coverage keys apply to every other row. When the tracker orders the page, every other row is ordered by coverage, the sum of page-local ``word_rank::idf`` of the query terms the row covers. On equal coverage, this seat's rows come first, then a newer filing, claim, or note from this seat, then a nearer project, then the earlier order. A ticket this seat filed, claimed, or noted, whose title, body or notes cover two query terms, is added to the page. A ticket with no seat tag is not this seat's, unless the tracker roster names only this seat. The row names the ticket id and the title, so ``ljos recall ID`` opens it.
 A search the pack answered with nothing prints no match-mode line. The line is ``Nothing matched "which fusion". Try a shorter query, such as: ljos search fusion``. When the
 pack is busy, search ranks by words. Cosine is not required then, and a
-hit that names the subject still answers.
+hit naming the subject still answers.
 
 A claim shown wrong is retracted with the deed that showed it. A contrary claim closes the old
 claim's window. The record that it was held stays.
@@ -373,12 +374,12 @@ When the seat goes on to use an island, ``ljos island --fire`` says so. The stro
 together, and the weight of each link between them grows. Links nobody walks fade without being
 deleted. That is Hebb's rule with Oja's forgetting term (doi:10.1007/BF00275687).
 
-The island lost as a ranking on LongMemEval_S. The fused arm on that run
+The island lost as a ranking on LongMemEval\ :sub:`S`. The fused arm on that run
 encodes with e5-large-v2. Activation flows to well-connected claims, and a
 question asks for something else. So the island is what the seat prints beside the hits for
 orientation, and what fires together after use. It is never the order the hits come in.
 
-``longmemeval_s_recall`` scored the public cleaned LongMemEval_S file on one CPU.
+``longmemeval_s_recall`` scored the public cleaned LongMemEval\ :sub:`S` file on one CPU.
 From a checkout, invoke it as ``cargo run --release -p longmemeval_s_recall``.
 Read the program at ``scripts/longmemeval_s_recall``.
 The program keeps a download only after the pinned sha256 matches.
