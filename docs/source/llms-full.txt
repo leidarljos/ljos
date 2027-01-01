@@ -1,4 +1,4 @@
-# ljos — Full Documentation Index
+# ljos - Full Documentation Index
 
 `ljos` is the seat CLI and MCP server over five distinct habitats (`cards`, `packset`, `deedar`, `vissue`, `claimdag`) plus argv guard checks (`policyd`).
 

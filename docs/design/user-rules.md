@@ -6,7 +6,7 @@ A preference is prose in the seat's pack.
 A rule is an argv glob with a deny or ask verdict, checked by
 `validate_rule` and enforced by `static_guard` through `verdict_for`.
 Both are pack atoms.
-The pack stamps a review date, a missing or elapsed date counts as due,
+The pack records a review date, a missing or elapsed date counts as due,
 and the sweep lapses a review past twice its interval.
 The prompt hook then shows at most three memories, and only ones that
 share words with the cue.
@@ -70,7 +70,7 @@ hook or a worktree script sets, is dropped first, so the fetch, the
 merge, the commit and the push never reach the repository that started
 ljos.
 None of those calls runs a hook from the repository, the login's
-`core.hooksPath` or `ljos git-hooks install`, so a sitting gate that
+`core.hooksPath` or `ljos git-hooks install`, so a sitting check that
 refuses a commit outside a tracker checkout does not stop the exchange.
 The push runs no hook either.
 The commit is authored and committed as the `user.name` and `user.email`
@@ -97,7 +97,7 @@ The author is the holder running the command.
 The reason is required.
 A row written with `ljos rule --user` also holds `pattern` and
 `verdict`, under the same checks as a seat rule.
-A row that names a person for the outbound-post guard holds two
+A row naming a person for the outbound-post guard holds two
 structured fields, `deny_mention` and `deny_reply_to`, each with
 `handles` and `names`.
 The guard never scans the prose.
@@ -144,7 +144,7 @@ The preface is at most 1200 characters.
 Rules that do not fit are counted in a trailing line, and the first rule
 is kept even when it has to be shortened.
 User rules are not marked seen and are not part of the three-memory cap,
-so a short cue or an empty pack does not hide them.
+so a short cue or an empty pack does not suppress them.
 The terminal harness, the command harness and opencode reach the text
 through `ljos hook`: session start prints it, and the prompt note prints
 it again. agy's first model call prints the session line, and later
@@ -168,11 +168,11 @@ A mention is `@handle`, or a name as a whole word, in the body or the
 title.
 A reply is the handle or the name in `in_reply_to`, `in_reply_to_user`
 or `reply_to`, or, on a tool whose name contains `reply`, any argument
-value that names them.
+value naming them.
 A bare comment id is not looked up, so a reply the command does not name
 is not denied.
-The editor harness's `beforeMCPExecution` hook otherwise answers allow,
-because `preToolUse` is its usual gate.
+The editor harness's `beforeMCPExecution` hook otherwise answers allow;
+`preToolUse` is its usual check.
 When this guard denies, that hook denies too.
 
 `gh pr comment 12 --body 'please ask @ocaisa'` is denied.

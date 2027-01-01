@@ -35,7 +35,7 @@ Words in the body are not that signal. A lesson that is not public is written to
 busy or absent pack does not drop it. A public lesson is not queued. When the pack is busy the command exits 1 and prints =Nothing was stored. Run `ljos remember` again.= When the pack does not answer the command exits 1 and prints =remember: the pack did not take it, and a public lesson is not queued. Run `ljos remember --public` again.= When the pack stays busy, a lesson that is not public
 exits 0 and prints =Queued; indexing waits for the pack.= A later
 ljos command sends the copy, and it stays queued if ljos is not run again. A second send does not
-store another lesson. The queued copy keeps the =--valid-from= and =--valid-to= window. A send that comes back as a different atom leaves that row queued and prints one warning.
+store another lesson. The queued copy keeps the =--valid-from= and =--valid-to= window. A send that returns a different atom leaves that row queued and prints one warning.
 A refusal on content names the case: size, or policy.
 A lesson that duplicates an atom already in the pack prints that atom id.
 
@@ -50,7 +50,7 @@ it names the directory. The pack is where the seat writes.
 
 A number the seat measures again and again, a benchmark score, a hook
 latency, a count of open tickets, is a habit. A reading is one verb.
-The one below is an example:
+Here is one example:
 
 #+begin_src console
 $ ljos habit mab-cr-all 0.535 --unit acc --every 7d --source example-0000

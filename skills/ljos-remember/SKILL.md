@@ -25,7 +25,7 @@ ljos rule '*--force*' --verdict deny --why "Never force push."
 ```
 
 - Keep each memory to one or two short sentences.
-  Write the fix, not the story: what to do, and why.
+  Write the fix directly: what to do, and why.
 - Before answering from memory, search: `ljos search TOPIC`.
   A miss prints `Nothing matched "TOPIC".` and, when one content word is
   shorter, names `ljos search WORD` in plain text.
@@ -95,13 +95,13 @@ ljos rule '*--force*' --verdict deny --why "Never force push."
   and says `Saved the person's preference`.
   Do not write it again.
   A lesson the person dictates, written with `ljos remember` in their
-  words, stands at once.
+  words, takes effect at once.
   Under a runner those words have to be in the prompt the hook kept.
   A runner with no prompt hook, `LJOS_CAPTURE=off`, a paraphrase, or a
   prompt older than an hour does not count as theirs.
   The match is four or more contiguous words of that prompt.
   It does not check that the person asserted the claim, and it is left
-  that way because tightening it is more than a one-line change.
+  that way because tightening it requires broader parser changes.
   The agent's own words are stored at once as a lesson labelled
   `agent-derived`, for the person to review.
 - A correction from the person ("you should have", "I told you") goes in

@@ -39,7 +39,7 @@ A store somewhere else needs no directory here. Set =DEEDAR_URL= to its address 
 * Check
 
 =ljos doctor= stops printing the =tickets= and =deeds= rows once both exist.
-Filing a ticket proves the tracker:
+Filing a ticket verifies the tracker:
 
 #+begin_src console
 $ ljos file "First ticket" -p demo

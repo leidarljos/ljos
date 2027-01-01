@@ -1,12 +1,12 @@
 ---
 name: ljos
 description: >
-  The seat protocol for vissue, packset, deedar, claimdag and consensus through ljos. On a runner that hides MCP tools, the pack is use_tool ljos__ljos_search, ljos__ljos_remember, and ljos__ljos_prefer, or CallDynamicTool with namespace ljos where the runner lists tool namespaces. Search the pack before answering from memory. Load before any work that touches an issue, a memory, a deed, a claim or a vote.
+  The seat protocol for vissue, packset, deedar, claimdag and consensus through ljos. On a runner omitting MCP tools, the pack is use_tool ljos__ljos_search, ljos__ljos_remember, and ljos__ljos_prefer, or CallDynamicTool with namespace ljos where the runner lists tool namespaces. Search the pack before answering from memory. Load before any work that touches an issue, a memory, a deed, a claim or a vote.
 ---
 
 # The seat protocol
 
-One seat, five stores, five questions. Ask the store that owns the question.
+One seat, five stores, five questions. Ask the store responsible for the question.
 `ljos` is the one command in front of them; `ljos-mcp` serves the same verbs
 over the Model Context Protocol (MCP). Every verb below has a tool of the same
 name with the prefix `ljos_`. The server lists the core tools unless
@@ -61,15 +61,15 @@ paraphrase is not the person's words. A prompt older than an hour is not
 the latest one. The match is a
 contiguous run of four or more words from the prompt the hook kept. It
 does not check that the person asserted the claim. Tightening that match
-is more than a one-line change, so it is left as it is. Prompt recall reads
+requires broader parser changes, so the rule stays as written. Prompt recall reads
 preferences first,
 then the person's words, then other claims, and leaves working notes out of
-the prompt fact block, whether the prompt names the issue or the seat
-already has it. `ljos recall` lists those working notes apart from the
+the prompt fact block, whether the prompt cites the issue or the seat
+already claimed it. `ljos recall` lists those working notes apart from the
 facts, under an `unverified logbook notes` heading, each labelled by its
 agent-derived origin.
 `finish` takes the lesson. A `checklist` heading with no recorded signoff step is ticked done and the claim on its parent stays. Otherwise, a ticket that is not a checklist heading and that this sitting claimed releases the claim. A recorded signoff step with missing checks is refused and the claim stays. A decision `--close` with no panel is refused and the claim stays. The tracker commit is pushed unless `LJOS_TRACKER_GIT` is `commit` or `off`, the checkout has no remote, the push destination is not `origin`'s default branch, or the push is refused, queued, or still running. In ljos-mcp, `ljos_start`, `ljos_sitting` and `ljos_claim`
-claim. `ljos_note` claims once more when a sitting left its claim pending, and so does `ljos_finish` on a non-checklist ticket this sitting claimed. `ljos_finish` ticks a `checklist` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. Without `close: true`, on a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not
+claim. `ljos_note` claims once more when a sitting left its claim pending, and so does `ljos_finish` on a non-checklist ticket this sitting claimed. `ljos_finish` ticks a `checklist` heading with no recorded signoff step done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. Pass `close: true` (or run `ljos finish ID --close`) to close a non-checklist ticket after its checks pass. Regular work needs a verified deed. A single holder may close when consensus has too few ballots. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. Without `close: true`, on a ticket this sitting claimed, other than a checklist heading, it releases the claim and does not
 complete the node; a node a gone conversation of this seat has claimed
 is released under that conversation's name. `ljos_complete` completes
 such a node under that conversation's name and takes no claim. Only
@@ -243,7 +243,7 @@ The sitting and finish follow `LJOS_TRACKER_GIT`: `push` commits, rebases with t
 Tracker git runs with no terminal prompt, no askpass and ssh in batch mode, so a remote that wants a credential fails at once.
 A `core.sshCommand`, `GIT_SSH_COMMAND` or `GIT_SSH` already set still runs, and it must not prompt either.
 A push that fails stays queued for the next write and the end of the session.
-`ljos sync` by hand always pulls and pushes a checkout that names a scope.
+`ljos sync` by hand always pulls and pushes a checkout naming a scope.
 An atom goes to the scope its `scope:NAME` entity names.
 An atom with no
 `scope:` entity stays on the primary log. `default_scope` in
@@ -329,7 +329,7 @@ Resume writers only when verification succeeds.
   `ljos deed --show ACCESSION` prints them once the stored copy checks.
   `ljos deed --remove ACCESSION --ticket ISSUE` drops a citation. The
   removal is appended. The heading is not rewritten.
-- A land summary, a report, a gate verdict or a log is a long note:
+- A land summary, a report, a check verdict or a log is a long note:
   `ljos note ISSUE --file PATH --kind land` keeps it as an org page beside
   the ticket, linked from one logbook line, and a note past 4 KiB is kept
   the same way. `ljos notes ISSUE` lists them and `ljos show ISSUE --long`
@@ -426,7 +426,7 @@ Resume writers only when verification succeeds.
   written with the rule it needs: `ljos prefer "..." --deny 'PATTERN'`.
   A preference alone is only recalled, never warned by. `ljos rules` lists
   what the hook warns by.
-  A preference that names the command it forbids, such as "use pnpm
+  A preference naming the command it forbids, such as "use pnpm
   instead of npm", prints the `ljos rule` command for its ask: pass it on
   to the person rather than running it yourself.
 - When the work wants readers with views of their own, such as a reviewer
@@ -536,8 +536,7 @@ Resume writers only when verification succeeds.
   A board this tracker projects
   from elsewhere takes the issue into its inbox under the printed id,
   so a child can name it at once.
-- At a usage limit the hook keeps the turn open once. Spend it on the record and
-  nothing else: `ljos note` the open ticket with what is done and left,
+- At a usage limit the hook keeps the turn open once. Spend it only on the record: `ljos note` the open ticket with what is done and left,
   `ljos file` each item left, `ljos note` each lesson, then stop.
 - Progress goes on the open ticket, dated: `ljos note "..."`, a longer
   report too. `ljos note ISSUE "..."` notes ISSUE. When this machine's
@@ -634,7 +633,7 @@ related memories only with `--verbose`, and learns from an outcome only
 when `--outcome` names one. Without
 `--lesson` it says so;
 a sitting that taught nothing worth two sentences is rare. A `checklist`
-heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` (or MCP `ljos_finish` with `close: true`) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus falls short. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. By hand, a
+heading with no recorded signoff step is ticked done, and the claim on its parent stays. A recorded signoff step stays TODO until its checks pass. A ticket that is not a checklist heading closes via `ljos finish ID --close` (or MCP `ljos_finish` with `close: true`) after its checks pass. Regular work needs a verified deed. A single holder may close when consensus has too few ballots. That close gets `double_check`. Decisions and explicit quorums of two or more require consensus. Split, blocking or unreadable ballots stop the close. By hand, a
 plain `finish` is two steps:
 
 1. `ljos remember "..."` when the sitting taught a lesson. `finish` files
@@ -701,7 +700,7 @@ those accuracies back as trust rows. Run it once per project after a few
 issues have been voted on, and again when many more have. A consensus
 under equal weights is a count; under calibrated rows it is not.
 
-## Refusals worth knowing
+## Common refusals
 
 - `claim: assignee busy HEX`: that name still has that node.
   `ljos release HEX --assignee NAME` hands it back, `ljos complete HEX`
@@ -750,7 +749,7 @@ under equal weights is a count; under calibrated rows it is not.
   deed. Add the printed `signer =` line to that file.
 - A `remember` past the pack's sentence, word, grade or adverb limits is
   stored anyway: the person's as written, an agent's as shorter copies,
-  with one warning line that names the limit. Reword it with `ljos
+  with one warning line naming the limit. Reword it with `ljos
   memories edit ID`. Credential-shaped text and an instruction to the
   model are not stored.
 - `ljos due` prints `0 due; nothing scheduled`: the seat has remembered
@@ -898,7 +897,7 @@ and so does a `seat=` line in `~/.config/ljos/env` or a row in `~/.config/ljos/s
 The same runner's shell finds that name through `LJOS_SEAT`, not through the process tree,
 so a runner's tools and its command-line verbs claim and vote as one.
 A read with none of those set looks at every seat. A write uses the login name, or a short stable name when that login is missing,
-and the first such write says to set `LJOS_SEAT`. An MCP write on a shared server needs the `seat` argument when that session has no stamped seat of its own. The call is refused in one line, and the write is not stored under a guessed seat. A read still runs. With `LJOS_SEAT` unset, Claude Code, Codex and Cursor each sit as the runner's name plus a short id of that session (`claude-k3j9x0a1b2`). Mail, claims and notes use that name, so two sessions can write to each other. Search and recall still read the runner as one family, so a lesson is not split. An exported `LJOS_SEAT` is the seat for every session that carries it. The holder (`alice@k3j9x0a1b2`) owns this conversation's claims. A `*_SESSION_ID` the runner wrote names the session, so a board says whose claim it is. A
+and the first such write says to set `LJOS_SEAT`. An MCP write on a shared server needs the `seat` argument when that session has no assigned seat of its own. The call is refused in one line, and the write is not stored under a guessed seat. A read still runs. With `LJOS_SEAT` unset, Claude Code, Codex and Cursor each sit as the runner's name plus a short id of that session (`claude-k3j9x0a1b2`). Mail, claims and notes use that name, so two sessions can write to each other. Search and recall still read the runner as one family, so a lesson is not split. An exported `LJOS_SEAT` is the seat for every session that carries it. The holder (`alice@k3j9x0a1b2`) holds this conversation's claims. A `*_SESSION_ID` the runner wrote names the session, so a board says whose claim it is. A
 `LJOS_SESSION_ID` a person or an env file set is kept as written. Occupancy is `{holder}:{issue}`, so two
 conversations of one runner hold two tickets, and a second sitting does not
 release the first. `ljos seat` prints both names
@@ -922,12 +921,12 @@ in the tracker's own checkout is never booked, but the git hook checks
 its seat and says, in the book log too, when that seat may not write.
 
 Every write records the seat that was checked. An `--assignee` (or MCP
-`assignee`) that names another seat is refused; only `ljos release HEX
+`assignee`) naming another seat is refused; only `ljos release HEX
 --assignee NAME` hands an issue to another seat, and NAME must itself be
 a seat the tracker's `vissue.toml` lists.
 
 A vote records any name. The other writes use the `seats` list in that file. `ljos seat add NAME`
-adds a seat. With no list, any named seat writes. A list that names no
+adds a seat. With no list, any named seat writes. A list naming no
 seat, or a file that is not TOML or that cannot be read, refuses the
 writes other than `vote`. A `vote` still records the ballot. A seat the
 list does not name is refused on those other writes, and the line names

@@ -75,7 +75,7 @@ Before either verb signals tailscaled, it checks that the pid still started at t
 A pid that no longer names that tailscaled gets no signal.
 The verb then drops the pid file and says so in its line.
 A pid file an older ljos wrote holds no start time either.
-`mesh up` says so, even when tailscaled already answers, because that tailscaled gets no signal and its writes get no label.
+`mesh up` says so, even when tailscaled already answers: that tailscaled gets no signal and its writes get no label.
 `mesh up` does not touch git config, hooks, a checkout or `~/.gitconfig`.
 
 ## `ljos mesh down`

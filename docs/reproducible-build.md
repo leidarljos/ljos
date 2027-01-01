@@ -1,6 +1,6 @@
-# Reproducible Release Build Recipe
+# Reproducible release build recipe
 
-To build byte-identical `ljos`, `ljos-mcp`, and `ljos-hud` binaries
+To produce identical `ljos`, `ljos-mcp`, and `ljos-hud` binaries
 across different checkout directories (whether under `/tmp` or inside
 `$HOME`), place `--remap-path-prefix=${SRCDIR}=/build/ljos` **after**
 `--remap-path-prefix=${HOME}=/home/build` in `RUSTFLAGS`.

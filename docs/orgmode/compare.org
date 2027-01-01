@@ -69,7 +69,7 @@ compares designs, not scores. ljos's own numbers are on
 
 * Against Linear, CLAUDE.md memory files and GitHub issues
 
-Most people reach ljos from one of these three. Each is better than ljos
+Teams moving to ljos often arrive from one of these three. Each is better than ljos
 at something, and the lists below say what. Read on 2026-11-19.
 
 ** Linear
@@ -82,7 +82,7 @@ GitHub integration, its own agent and an MCP server
   is no account and no server to run. A claim on a held ticket is refused
   and names the holder, and the tickets sit beside the memory and the
   votes.
-- Where Linear is better: it has a web app people want to open, planning
+- Where Linear is better: it has a web app people open regularly, planning
   views across a team, triage of work nobody planned, integrations with
   GitHub, Slack, Sentry and Jira, and roles and permissions. ljos has no
   web app and no planning views. If people use the tracker more than

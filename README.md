@@ -5,7 +5,7 @@ Both are plain files on your machine, and both come back to the agent when it st
 
 - A lesson you write once is shown to the agent before the model reads a prompt that bears on it.
 - A ticket has one holder. A second agent that claims it is refused, and the refusal names the holder.
-- A risky command, such as a force push, draws a warning that names the rule. The command still runs: ljos is not a sandbox.
+- A risky command, such as a force push, draws a warning naming the rule. The command still runs: ljos is not a sandbox.
 - `ljos onboard` registers all of this with Claude Code, Cursor and Codex, whichever are installed.
 
 [//]: # ([[[cog import ljos_version as v; v.lines("These notes describe ljos {version}.")]]])
@@ -25,7 +25,7 @@ Docs: https://leidarljos.github.io/ljos/
 
 ## Install and first minute
 
-ljos runs on Linux and macOS, on x86_64 and aarch64. Windows works through WSL and is untested.
+ljos runs on Linux and macOS, on x86_64 and aarch64. Windows works through Windows Subsystem for Linux (WSL) and is untested.
 
 <!-- ljos-quickstart:start -->
 ```
@@ -79,7 +79,7 @@ ljos onboard
 
 ## What holds
 
-- No model writes, rewrites or picks a lesson. The sentence is stored as written, and every store is a file you can open.
+- No model writes, rewrites or picks a lesson. The sentence is stored as written, and every store is a plain local file.
 - 11,592 tokens for the 22 core Model Context Protocol (MCP) tools, against 26,649 for all 60 ([count](measurements/mcp-size.txt)).
 - The prompt hook takes 139.1 ms at the median with 10,000 lessons stored ([run](measurements/hook-latency.txt)).
 - The duplicate check merged none of 186 pairs of different lessons and found 12 of 78 duplicate pairs ([run](measurements/lesson-duplicates.txt)).

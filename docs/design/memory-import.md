@@ -19,7 +19,7 @@ and a scope.
 Keep the state directory outside the tracker.
 
 Search and recall still read records from `.ljos/memory/kept/`.
-A local retirement mark hides the old copy from search and leaves the
+A local retirement mark suppresses the old copy from search and leaves the
 tracker file intact.
 Import slots keep their usual paths.
 

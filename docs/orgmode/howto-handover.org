@@ -53,5 +53,5 @@ The sample is a bag with no deeds.
 =size=; =handover --since-size= puts the bridge from that size into the
 bag. =--since= then needs the bridge to start at the head you kept and end
 at the one in the bag, so a sender who rewrote the log in between fails the
-check. A bridge alone proves nothing, because the sender picks both of its
+check. A bridge alone verifies nothing; the sender picks both of its
 ends. This needs deedar with =check --keep=.

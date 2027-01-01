@@ -61,7 +61,7 @@ A recorded signoff step stays TODO until its checks pass.
 A ticket that is not a checklist heading closes via `ljos finish ID --close`
 (or MCP `ljos_finish` with `close: true`) after its checks pass.
 Regular work needs a verified deed.
-A single holder may close when consensus falls short.
+A single holder may close when consensus has too few ballots.
 That close gets `double_check`.
 Decisions and explicit quorums of two or more require consensus.
 Split, blocking or unreadable ballots stop the close.

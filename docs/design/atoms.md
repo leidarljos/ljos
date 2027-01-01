@@ -21,9 +21,9 @@ The base is `<stem>.jsonl.age`, where the stem is `<host>` or
 Its plaintext starts with the header line
 `{"ljos_log":1,"host":H,"scope":S}`, then one atom per line, sorted by
 id, with `embedding` dropped.
-This is the single file earlier versions wrote.
+Earlier versions wrote that single file.
 
-The chunks are `<stem>.chunks/1.age`, `<stem>.chunks/2.age` and so on,
+The chunks are `<stem>.chunks/1.age`, `<stem>.chunks/2.age` and higher numbers,
 sealed to the same recipients as the base.
 A chunk's first line is its header,
 `{"ljos_chunk":N,"host":H,"scope":S,"base":"sha256:<hex>"}`, where `N`
@@ -36,7 +36,7 @@ An atom that carries `ljos_drop` beside other keys is an atom line.
 
 The digest is `<stem>.digest`, one line of three fields: the work id of
 the log's plaintext, the work id of its recipients, and one digest over
-the ciphertext of the base and each chunk in turn.
+the ciphertext of the base and each sequential chunk.
 An export whose three fields match the digest in the tree writes
 nothing.
 A log that a merge or a checkout replaced under the same atoms no longer
@@ -104,7 +104,7 @@ A git `index.lock` that stops the attributes stage does not decide it.
 ## Compaction
 
 A new chunk folds into the chunk before it, its lines winning, while its
-plaintext comes to at least half of that chunk's, and so on down.
+plaintext comes to at least half of that chunk's, repeating down the stack.
 The fold takes that chunk's number, and chunk files from that number on
 are removed.
 Folding into the base is a whole seal, so the log is sealed whole once
@@ -144,7 +144,7 @@ An ljos that reads chunks but does not fold them reads a folded log, as
 a folded chunk is a chunk with more lines.
 A log it left at 64 chunks folds on the next sync of an ljos that folds.
 
-An ljos from before chunks still reads the base and nothing else.
+An ljos from before chunks still reads only the base.
 Until the next whole seal, it misses the atoms the chunks add, change or
 drop, so every machine that imports a log should run a version that
 reads chunks.
@@ -159,8 +159,8 @@ this machine's log whole in memory and writes only the file git hands
 it.
 Chunk files carry no merge driver. ljos's own push can stop a replay on
 any file of this machine's log: base, digest or chunk.
-It then seals the log whole from the pack and writes a digest that names
-no sealed file.
+It then seals the log whole from the pack and writes a digest naming no
+sealed file.
 It drops the chunk directory from the index and the work tree.
 
 A plain git merge can still pair a base with chunks sealed over another
@@ -183,4 +183,4 @@ and chunk directory of it out of the tree on the next export.
 
 Chunks stop the growth from the first sync after upgrading.
 They do not shrink the history a tracker already has. ljos does not
-rewrite tracker history; that is left to whoever owns the tracker.
+rewrite tracker history; that is left to the tracker maintainer.

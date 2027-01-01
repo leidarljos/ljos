@@ -25,7 +25,7 @@ inbox, as `tracker_projection.rs` does.
 A mirror on the second board thus wins over a pending copy on the first.
 Repeated reads leave the inbox, mirror and source byte for byte intact.
 Only the writer at the source folds pending records.
-A projected title or claim is no proof that the viewer holds a claim.
+A projected title or claim does not establish that the viewer holds a claim.
 
 If a project and its tracker travel together, give the tracker a
 separate checkout and keep its history out of product commits.
@@ -42,7 +42,7 @@ The HUD reads a local snapshot today.
 A remote view would start at `Gate.challenge` and require protocol
 version 2.
 The host would bind the challenge to one tracker, version and seat,
-consume it once and check its proof against a pinned key.
+consume it once and check its signature against a pinned key.
 An absent version, an unknown version or an unknown seat ends the call.
 A display name, host name or reported grant confers no permission.
 Check each operation against the current rights on the server.
@@ -53,7 +53,7 @@ The viewer requests events strictly after that number.
 A gap, a restart or a resync event invalidates the view.
 Fetch another snapshot before accepting further events.
 Do not retain rows when the reader loses access.
-An unavailable remote board must not silently switch to a local board.
+An unavailable remote board must not switch without notice to a local board.
 Closing a view drops its watch handle.
 The server bounds each queue and coalesces overflow into one resync.
 
@@ -65,7 +65,7 @@ Identifiers must be nonempty and free of control characters and
 surrounding whitespace.
 Never retry a malformed binary message as text.
 
-## What a ballot proves
+## What a ballot verifies
 
 The tracker counts the verified vote.
 The transport cannot count it a second time.
@@ -87,7 +87,7 @@ outside the signature.
 The ballot version is 3, independent of the board protocol version.
 An omitted confidence differs from an explicit zero.
 
-A ballot signature alone cannot prove which tracker the voter meant.
+A ballot signature alone cannot verify which tracker the voter meant.
 Bind the request to the authenticated tracker and board, check its
 generation, compare the voter with the admitted seat and verify the
 pin before recording a new vote.
@@ -95,7 +95,7 @@ Persist the vote and signature together.
 A retry after a lost reply must first check for that signed vote.
 Return its recorded result once, even if the board has advanced.
 Reject a different request against a stale generation.
-A disconnected client cannot assume that a write failed.
+A disconnected client cannot infer that a write failed.
 
 A tally reports its rule, missing seats, a split and any block.
 An advisory count can inform one holder's decision.
@@ -139,7 +139,7 @@ Record verification on a read and a full vault check answer different
 questions.
 The proposed `Log` interface cannot substitute one for the other.
 Keep it disconnected from live storage until an implementation can
-demonstrate concurrent append, interruption, rotation and replay
+verify concurrent append, interruption, rotation and replay
 against a persisted head.
 
 ## Decisions that need a ballot

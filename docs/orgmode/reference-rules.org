@@ -65,7 +65,7 @@ and keep the runner where it cannot reach what it must not touch.
 On the wire, a rewrite is one line of three tab-separated fields: =allow=, =rewrite= and the new command.
 The new line runs only when the guard has no warning on it. The hook hands it back as the updated input for
 the harnesses that accept one, including the editor harness's =preToolUse=. A runner without that field runs the old line, with
-a warning that names the new command. The first rewrite runs the command through =uv run=.
+a warning naming the new command. The first rewrite runs the command through =uv run=.
 
 Each swap also shows a note naming both commands and leaves a row in
 =$XDG_DATA_HOME/ljos/rewrite.jsonl=. Set =rewrite = false= in a repository's
@@ -99,7 +99,7 @@ Under =setsid=, =script= or =env -i=, as if from the person's terminal, the call
 The rule is still the agent's.
 
 The tracker write check warns on a command, or a file tool, that writes the tracker's files by hand. Ticket text is data.
-A ticket body that names a path or a command is never read as one.
+A ticket body naming a path or a command is never read as one.
 
 The push check warns on a push onto a protected branch when the ticket of
 the current sitting has no settled consensus. It covers =develop= and =main= unless
@@ -116,7 +116,7 @@ A user or seat layer can set another number.
 A repository layer can raise it.
 =pre-push= returns an error when the ref list or a commit cannot be read.
 =git push= aborts when that hook exits non-zero.
-This is solo mode when =vissue.toml= lists one active seat.
+That single-seat configuration is solo mode when =vissue.toml= lists one active seat.
 In a checkout whose git config sets =ljos.requirePushConsensus= to true, =pre-push= stops such a push instead of warning.
 
 For a release checkout, set =ljos.releaseTicket= with =git config --local ljos.releaseTicket PROJECT-ID=.
@@ -191,5 +191,5 @@ The receipt relies on the integrity of the local user-rule file. Its digest bind
 
 * Threat model
 
-The pack token is sent only to the socket address the writer's URL resolved to, and only after that address has refused an unknown atom id with no token and with a token that is not this seat's. The request that carries the token may be the next connection; a later request proves again. A redirect is not followed, and a proxy in the environment is not used.
-A process of the same user that reads the token file can still answer as the pack. The proof cannot tell that process from packsetd; a writer that signs its answers, or that runs as another user, would.
+The pack token is sent only to the socket address the writer's URL resolved to, and only after that address has refused an unknown atom id with no token and with a token that is not this seat's. The request that carries the token may be the next connection; a later request verifies again. A redirect is not followed, and a proxy in the environment is not used.
+A process of the same user that reads the token file can still answer as the pack. The verification cannot tell that process from packsetd; a writer that signs its answers, or that runs as another user, would.

@@ -52,7 +52,7 @@ source	CURSOR_CONVERSATION_ID in this process
 #+end_src
 # END ljos-sample agents-seats
 
-When both Codex variables are set, =CODEX_THREAD_ID= is the one that names the seat. The holder is the seat, an =@=, and the same short id. Mail is addressed to the seat. A claim is held under the holder, so two sessions do not hold one ticket together.
+When both Codex variables are set, =CODEX_THREAD_ID= names the seat. The holder is the seat, an =@=, and the same short id. Mail is addressed to the seat. A claim is held under the holder, so two sessions do not hold one ticket together.
 
 * Set a name when the sessions should be one seat
 
@@ -111,7 +111,7 @@ The id on a search row opens with =ljos show=. A =local:= id opens the same way.
 
 * Mail the other session
 
-Session two stores a lesson, so the pack has heard from it. =ljos send= prints =sent ID from SEAT to RECIPIENT=. The recipient's inbox shows the message. The sender's inbox shows a receipt once that message has been read, not the message itself. A name no seat has written under is refused, and the line lists every seat that has. =--new-seat= writes to a seat that has not started.
+Session two stores a lesson, so the pack has heard from it. =ljos send= prints =sent ID from SEAT to RECIPIENT=. The recipient's inbox shows the message. The sender's inbox shows a receipt once the recipient reads that message. A name no seat has written under is refused, and the line lists every seat that has. =--new-seat= writes to a seat that has not started.
 
 # BEGIN ljos-sample agents-mail
 #+begin_src console
@@ -191,7 +191,7 @@ claude-dxw6sq4j7l@dxw6sq4j7l, so run `ljos send claude-f2pu9d56g0 TEXT`.
 #+end_src
 # END ljos-sample agents-tickets
 
-=ljos recall= prints the ticket from the one tracker, so both sessions read the same text. The related lesson is this runner's, so it has no =from= line. The Cursor search above is the one that names the other runner.
+=ljos recall= prints the ticket from the one tracker, so both sessions read the same text. The related lesson is this runner's, so it has no =from= line. The Cursor search above names the other runner.
 
 # BEGIN ljos-sample agents-recall
 #+begin_src console

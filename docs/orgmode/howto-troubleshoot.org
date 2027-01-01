@@ -123,7 +123,7 @@ A tracker directory this account cannot write fails the same way:
 no	tickets	vissue 0.24.1 root=/tmp/seat/tracker prefix=Software from VISSUE_ROOT=/tmp/seat/tracker; /tmp/seat/tracker is not writable. `chmod u+w /tmp/seat/tracker` lets this account file tickets
 #+end_src
 
-A stale config is a =vissue/config.toml= that names a missing directory.
+A stale config is a =vissue/config.toml= naming a missing directory.
 The printed row is:
 
 #+begin_src text
@@ -230,7 +230,7 @@ A value of 1 or 2 shortens that wait.
 Then the finish hands the tracker back and leaves the graph for a later
 call.
 It prints the quiet-graph line, which says the finish is saved in the
-tracker, or a line that names the seconds of the wait.
+tracker, or a line naming the seconds of the wait.
 With the 3 s default that line is
 =claim graph did not answer in 3s; a later call settles the claim graph=.
 A =LJOS_CALL_TIMEOUT= shorter than the graph wait ends the wait first,
@@ -254,8 +254,7 @@ info	deeds	deedar not on PATH, so run `curl -fsSLO https://github.com/leidarljos
 #+end_src
 
 The =vissue= and =claimdag= rows are the same shape.
-A missing sibling names the release install command, not a crates.io
-version.
+A missing sibling names the release install command directly.
 A required binary exits 1.
 The tickets and deeds rows are info when the program is the thing that
 is missing.

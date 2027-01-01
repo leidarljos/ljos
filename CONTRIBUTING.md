@@ -18,7 +18,7 @@ Deciding whether a fragment is needed is the contributor's job.
 The type is one of `feature`, `bugfix`, `doc`, `removal` or `misc`.
 A change with no pull request yet can use `+<branch>.<type>.md`.
 A second fragment for the same number and type is
-`<PR number>.<type>.1.md`, then `.2`, and so on.
+`<PR number>.<type>.1.md`, then `.2`, and higher numbers.
 Write the entry as one Markdown bullet body with no leading dash, and
 end it with a full stop.
 All prose in this repository is wrapped with
@@ -64,14 +64,13 @@ An all-digit issue folds through `int`, so `007.<type>.md` and
 An issue that starts with `+` is cleared and its counter comes from a
 per-category count that starts at 0, so `+a.<type>.md` and
 `+a.<type>.0.md` are two keys.
-A digit `int` cannot read, such as `²`, is an error that names the file.
+A digit `int` cannot read, such as `²`, is an error naming the file.
 At release time `towncrier build --version X.Y.Z` collects the fragments
 into `CHANGELOG.md` and removes them.
 A patch release (`Z` is not 0) carries fixes, documentation and
 miscellaneous entries only.
-A `feature` or `removal` fragment needs a minor bump, because towncrier
-files every `feature` fragment under Features whatever version it is
-given.
+A `feature` or `removal` fragment needs a minor bump; towncrier files
+every `feature` fragment under Features whatever version it is given.
 `scripts/changelog-check.py` fails when `Cargo.toml` names a patch
 version that has no section in `CHANGELOG.md` yet and a `feature` or
 `removal` fragment is waiting, and when a release after 0.45.4 has a
@@ -195,7 +194,7 @@ The identity test covers a clean range, a wrong author, a wrong
 committer, a GitHub merge signed by a throwaway key the test pins, the
 same merge under GitHub's key, an unsigned GitHub merge, a GitHub commit
 that is not a merge, a signed merge with another committer, a merge
-signed by an unpinned key whose user ID says GitHub, a pin that names a
+signed by an unpinned key whose user ID says GitHub, a pin naming a
 signing subkey, a subkey of an unpinned primary key, a subkey of a
 pinned primary key, a merge signed by a key the key file lacks, a merge
 signed by an expired pinned key, a key file that lacks a pinned key,

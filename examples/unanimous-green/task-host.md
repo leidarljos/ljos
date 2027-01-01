@@ -1,8 +1,8 @@
-# Unanimous green (Task host)
+# Unanimous green (task host)
 
 Same loop as the Rhai host.
 This host has no workflow runner for that script.
-Two isolated implementer workers, then two reviewers.
+Two separate implementers, then two reviewers.
 `ljos` is the seat.
 
 ## Setup
@@ -23,7 +23,7 @@ Export `VISSUE_AGENT` to that name on every vote.
 1. `ljos recall <id>`.
    If Produced is empty after a tree change, the implementers have not
    cited a deed.
-2. Launch two isolated implementers.
+2. Launch two separate implementers.
    They do not share a tree.
    Each reads the ticket, implements, freezes a deedar product, and runs
    `ljos deed <id> --add <accession>`.
@@ -47,4 +47,4 @@ Export `VISSUE_AGENT` to that name on every vote.
 ## Reject
 
 A reject is a defect.
-The next implement round does that gap, then the four seats vote again.
+The next implement round does that gap, then all four seats vote again.

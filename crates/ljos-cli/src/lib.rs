@@ -316,7 +316,7 @@ pub const PROTOCOL: &str = include_str!("../doc/protocol.md");
 pub fn skill_text() -> String {
     format!(
         "---\nname: ljos\ndescription: >\n  The seat protocol for vissue, packset, deedar, claimdag and \
-consensus through ljos. On a runner that hides MCP tools, the pack is use_tool \
+consensus through ljos. On a runner omitting MCP tools, the pack is use_tool \
 ljos__ljos_search, ljos__ljos_remember, and ljos__ljos_prefer, or CallDynamicTool \
 with namespace ljos where the runner lists tool namespaces. Search the pack \
 before answering from memory. Load before any work that touches an issue, a memory, \

@@ -16,10 +16,10 @@ jobs. The seat integrates with them rather than re-running them:
 
 | System | What it does | How the seat meets it |
 |---+---+---|
-| Mem0 (doi:10.48550/arXiv.2504.19413) | a model extracts facts from a conversation and decides per fact whether to add, update, delete or leave the store. | the seat does not extract: it stores an agent's lesson as written, labelled agent-derived and unreviewed, and a review keeps or drops it. At =SessionEnd= the seat keeps up to five cue-word sentences from the person's and the agent's prose as unverified agent notes the prompt hook never injects, and =LJOS_EXTRACT=off= turns that off. The read is on by default, and a note is written only when the conversation has an open sitting. With no sitting the hook prints one line and writes nothing, because packset keeps only notes that belong to a ticket. |
+| Mem0 (doi:10.48550/arXiv.2504.19413) | a model extracts facts from a conversation and decides per fact whether to add, update, delete or leave the store. | the seat does not extract: it stores an agent's lesson as written, labelled agent-derived and unreviewed, and a review keeps or drops it. At =SessionEnd= the seat keeps up to five cue-word sentences from the person's and the agent's prose as unverified agent notes the prompt hook never injects, and =LJOS_EXTRACT=off= turns that off. The read is on by default, and a note is written only when the conversation has an open sitting. With no sitting the hook prints one line and writes nothing; packset keeps only notes that belong to a ticket. |
 | Zep (doi:10.48550/arXiv.2501.13956) | a temporal knowledge graph with edges carrying the time an edge became true and stopped being true, plus fused lexical, dense and graph retrieval | the pack carries the same two times on every claim (written-at and the live window a superseding claim closes) and fuses a prefix scan, BM25+ and a dense ballot; a Zep graph can be read as trust rows and island links, not as a second store |
 | Letta, formerly MemGPT (doi:10.48550/arXiv.2310.08560), with sleep-time compute (doi:10.48550/arXiv.2504.13171) | a small core memory the model edits with tools, plus recall and archival stores reorganised between turns | the seat's review clock (=ljos due=, =graded=) is the reorganisation, but it runs on Free Spaced Repetition Scheduler (FSRS) retrievability rather than on a model pass, so it works with no model at all |
-| HippoRAG (doi:10.48550/arXiv.2405.14831, doi:10.48550/arXiv.2502.14802) | a knowledge graph retrieved by personalised PageRank from the entities a question names | the island (=ljos island=) is the same idea over Hebbian link weights, read beside the fused hits for orientation rather than in their place, because measured as a ranking it lost; see the explanation |
+| HippoRAG (doi:10.48550/arXiv.2405.14831, doi:10.48550/arXiv.2502.14802) | a knowledge graph retrieved by personalised PageRank from the entities a question names | the island (=ljos island=) is the same idea over Hebbian link weights, read beside the fused hits for orientation rather than in their place; measured as a ranking it lost, as shown in the explanation |
 | MemoryBank (doi:10.48550/arXiv.2305.10250), Generative Agents (doi:10.48550/arXiv.2304.03442) | forgetting on an Ebbinghaus curve refreshed by recall; ranking by recency, importance and relevance plus reflection | forgetting here is by review, not by age: FSRS retrievability scales search, and a never-recalled lesson lapses like a missed review |
 | Seldon ([[https://github.com/seldon-code/seldon][seldon-code/seldon]]) | the Ordinary Differential Equation (ODE) engine for opinion dynamics | =ljos-consensus settle --seldon= writes its inputs and reads its output, so the discrete step is checked against a second implementation without linking its GNU General Public License (GPL) code |
 
@@ -119,7 +119,7 @@ Auggie's command is quoted for the shell. The ljos executable is also quoted in
 Cline's scripts when its path contains spaces. Amp's delegate names the script
 as a raw path. Re-onboarding repairs every Auggie group, Windsurf entry or Amp
 permission that ljos owns and leaves unrelated entries in place. Ownership is
-read from the hook's command or the delegate path, not from a note beside it.
+read from the hook's command or the delegate path directly.
 By default the answer
 never denies, asks or blocks, apart from a cloud seat's push rule; a rule that fires is one
 warning line in the column above. The cloud seat push rule is that runner's own deny, with exit 2 where the runner
@@ -148,12 +148,12 @@ ahead unchecked.
 | the editor harness | runs: the seat does not set =failClosed= | runs | =beforeShellExecution= blocks it | the editor harness hooks docs |
 | GitHub Copilot CLI | blocked | runs | falls through to Copilot's own permission flow | [[https://docs.github.com/en/copilot/reference/hooks-reference][hooks reference]] |
 | Gemini CLI | runs, with a warning | not documented | runs | [[https://geminicli.com/docs/hooks/reference/][hooks reference]] |
-| Windsurf (Devin Desktop) | runs; only exit 2 blocks | not documented | not read; the exit code decides | [[https://docs.devin.ai/desktop/cascade/hooks][Cascade hooks]] |
-| Factory droid | runs; only exit 2 blocks | not documented | not read; the exit code decides | [[https://docs.factory.ai/harness/hooks][hooks]] |
-| Kiro | blocked | not documented | not read; the exit code decides | [[https://kiro.dev/docs/hooks/actions/][hook actions]] |
+| Windsurf (Devin Desktop) | runs; only exit 2 blocks | not documented | not read; the exit code governs | [[https://docs.devin.ai/desktop/cascade/hooks][Cascade hooks]] |
+| Factory droid | runs; only exit 2 blocks | not documented | not read; the exit code governs | [[https://docs.factory.ai/harness/hooks][hooks]] |
+| Kiro | blocked | not documented | not read; the exit code governs | [[https://kiro.dev/docs/hooks/actions/][hook actions]] |
 | Cline | not documented | not documented | not documented | [[https://github.com/cline/cline][cline/cline]] |
-| Qwen Code | runs; only exit 2 blocks | not documented | not read; the exit code decides | [[https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/][hooks]] |
-| Crush | runs; only exit 2 blocks | runs | not read; the exit code decides | [[https://github.com/charmbracelet/crush/blob/main/docs/hooks/README.md][hooks]] |
+| Qwen Code | runs; only exit 2 blocks | not documented | not read; the exit code governs | [[https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/][hooks]] |
+| Crush | runs; only exit 2 blocks | runs | not read; the exit code governs | [[https://github.com/charmbracelet/crush/blob/main/docs/hooks/README.md][hooks]] |
 
 The seat does not turn a fault into a refusal. A =ljos-policyd= that is missing, hangs, crashes,
 or prints no answer lets the command run, and ljos logs a warning. So do a relay that cannot read its
@@ -177,7 +177,7 @@ so every integration is testable without the runner. =scripts/smoke.sh= does exa
 policyd can also answer a command with a fixed one. The new line runs only
 when the guard has no warning on it. The harnesses that accept an updated command, including the editor harness's =preToolUse=, take it
 through the hook's updated input. Every other runner in the table runs the old line, with a
-warning that names the new command.
+warning naming the new command.
 
 * Dogfooding
 
@@ -186,6 +186,6 @@ claim graph, lessons are remembered with =ljos remember= and reviewed
 with =ljos due=, panel decisions are settled with =ljos consensus= and
 calibrated with =ljos calibrate=, and releases cite their deeds. When an
 integration breaks, the breakage is filed as an issue in the tracker
-first, because a conversation that has no issue is told to file one
+first; a conversation that has no issue is told to file one
 and sit. The measure of this page is whether the next runner takes an
 afternoon: one envelope, the events that runner names, one contract.

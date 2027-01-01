@@ -84,7 +84,7 @@ Otherwise it is `CURSOR_AGENT_ID`, `CLOUD_AGENT_ID`, `AGENT_ID`,
 `ridley-ci-a-555001`.
 Unset, the seat is the harness name and that id, or the machine name
 when there is no id.
-A seat left in `~/.config/ljos/env` by an earlier boot does not hide a
+A seat left in `~/.config/ljos/env` by an earlier boot does not mask a
 new id.
 
 Each seat signs its ballots and its handovers with
@@ -206,7 +206,7 @@ to `TODO` when a sitting runs under `LJOS_TRACKER_GIT=push`.
 `ljos cloud up` does the same for its own seat's claims only.
 The release is pushed with the other tracker writes.
 A claim is this machine's when a hold record here names it.
-A claim another machine or seat has is not recorded here and stays,
+A claim another machine or seat has stays absent from this host's records and remains in place,
 however old it is.
 A claim this machine still has is kept.
 The hold is the nearest program above the command that is not a shell,
@@ -301,7 +301,7 @@ that matches the plugin's version.
 It checks the tarball's SHA-256 before it installs anything into
 `~/.local/bin`.
 A second launcher waits for the first to finish.
-A lock whose launcher died, or that names no pid, is taken over at once.
+A lock whose launcher died, or naming no pid, is taken over at once.
 A binary that cannot be moved into place stops the install, and the
 launcher says which one.
 `LJOS_PLUGIN_FETCH=0` turns the fetch off, and `LJOS_PLUGIN_FETCH=1`
@@ -475,7 +475,7 @@ ljos slot ISSUE ridley-review --model model-a --run "$AGENT_ID" --key "$RUN_KEY"
 
 `ridley-review` is the run's `LJOS_SEAT`, and the run id is appended the
 way `cloud up` appends it.
-A seat already ending in that suffix is refused, because `ridley-review`
+A seat already ending in that suffix is refused; `ridley-review`
 on that run boots as the same seat.
 `RUN_KEY` is the public key on the `seat key:` line `cloud up` prints on
 the run: the run mints its key on its own machine, and that key is
@@ -607,7 +607,7 @@ started inside a script is not read.
 level.
 Git runs only the hooks the repository and the login already name.
 On a seat an earlier `cloud up` set up, it unsets a global or local
-`core.hooksPath` that names `~/.config/ljos/hooks`.
+`core.hooksPath` naming `~/.config/ljos/hooks`.
 It removes the pre-push script it wrote there, and it puts a booked hook
 back where its chain stub wrapped one.
 Each of those steps prints one `hooks:` line, and any other hooks path
@@ -621,7 +621,7 @@ The shell guard warns on `--no-verify`, a `-c` or
 `--config core.hooksPath`, the `GIT_CONFIG_*` variables that set that
 key, and a write to a gitconfig, the push allowlist, or a curl or wget
 config.
-Each of those still runs, with one allow-with-warning line that names
+Each of those still runs, with one allow-with-warning line naming
 `cloud-cursor-push` and a `warn` row in the bypass log.
 A write inside the git hooks directory names `writes-seat-file` instead.
 The push that shares user rules runs no hook.
