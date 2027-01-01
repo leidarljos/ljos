@@ -1,5 +1,5 @@
 #+title: Run a recurring release as a workflow
-#+description: Define a versioned Org skeleton, file one ticket per step, and close the release on a deed plus a ship consensus.
+#+description: Define a versioned Org skeleton, file one ticket per step, and close the release on a deed plus a release consensus.
 #+options: toc:nil num:nil
 
 A release is the same DAG every time: changelog, version bump, tests, docs, tag, artifacts, a packaging notice, review, and a sign-off. The skeleton is an Org file in the repository. Each run is a parent ticket and one child per step.

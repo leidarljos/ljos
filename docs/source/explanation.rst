@@ -1,12 +1,11 @@
+.. [[[cog import ljos_version as v; v.lines("", ":description: This page describes ljos {version}.", ":cover: https://leidarljos.github.io/ljos/_static/og.png", "", "This page describes ljos {version}.", "")]]]
+
 :description: This page describes ljos 1.4.0.
 :cover: https://leidarljos.github.io/ljos/_static/og.png
 
-===========
-Explanation
-===========
-
-
 This page describes ljos 1.4.0.
+
+.. [[[end]]]
 
 One seat over the habitats
 ==========================
@@ -58,7 +57,7 @@ Before an agent's shell command runs, the runner's hook hands it to ``ljos hook`
 asks ``ljos-policyd`` and relays the answer. policyd is the one place that says whether a
 command is dangerous. It is the trusted part. ljos is not. By default neither stops the
 command: the answer is a label and a warning line, and the command runs.
-block-on-warning does not block. It warns with the rule's label.
+``block-on-warning`` does not block. It warns with the rule's label.
 A cloud seat's push rule, below, is the one exception.
 
 An earlier ljos ran nine checks of its own before it asked policyd. Each check came from a
@@ -104,20 +103,20 @@ policyd warns on a token on the command line. A remote URL that carries a token 
 line, so the warning is the same. The line is kept in shell history, and the token is visible
 in the process list.
 
-Push with a credential through GIT\ :sub:`ASKPASS` or a git credential helper, never with a token in the URL or argv.
+Push with a credential through GIT_ASKPASS or a git credential helper, never with a token in the URL or argv.
 
-GIT\ :sub:`ASKPASS` names a program. Git runs that program and reads the password from its standard
+``GIT_ASKPASS`` names a program. Git runs that program and reads the password from its standard
 output. The program prints the token alone. Git passes its prompt as the program's only
-argument. /path/to/askpass and REF are placeholders.
+argument. ``/path/to/askpass`` and ``REF`` are placeholders.
 
 .. code:: console
 
    $ GIT_ASKPASS=/path/to/askpass git push origin REF
 
 A git credential helper is a program git runs when it needs a password. Git passes the
-argument get. The helper prints two lines. The first line is username=USER. The second line
-is password= with the token immediately after the equals sign. The helper reads the token
-from a file. The git command names the helper. /path/to/helper, USER and REF are placeholders.
+argument ``get``. The helper prints two lines. The first line is ``username=USER``. The second line
+is ``password=`` with the token immediately after the equals sign. The helper reads the token
+from a file. The git command names the helper. ``/path/to/helper``, ``USER`` and ``REF`` are placeholders.
 
 .. code:: console
 
@@ -374,12 +373,12 @@ When the seat goes on to use an island, ``ljos island --fire`` says so. The stro
 together, and the weight of each link between them grows. Links nobody walks fade without being
 deleted. That is Hebb's rule with Oja's forgetting term (doi:10.1007/BF00275687).
 
-The island lost as a ranking on LongMemEval\ :sub:`S`. The fused arm on that run
+The island lost as a ranking on LongMemEval_S. The fused arm on that run
 encodes with e5-large-v2. Activation flows to well-connected claims, and a
 question asks for something else. So the island is what the seat prints beside the hits for
 orientation, and what fires together after use. It is never the order the hits come in.
 
-``longmemeval_s_recall`` scored the public cleaned LongMemEval\ :sub:`S` file on one CPU.
+``longmemeval_s_recall`` scored the public cleaned LongMemEval_S file on one CPU.
 From a checkout, invoke it as ``cargo run --release -p longmemeval_s_recall``.
 Read the program at ``scripts/longmemeval_s_recall``.
 The program keeps a download only after the pinned sha256 matches.

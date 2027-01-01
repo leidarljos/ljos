@@ -162,7 +162,7 @@ which prints them. Until the name is in the file,
 
 ``--dry-run`` reports what would be written. The name ``runner`` in the example
 is not a program. Until that program is on ``PATH``, the mcp line is
-``no`` and says :literal:`runner is not on PATH and must be installed, so run \`ljos onboard --harness runner-with-a-command\`.`
+``no`` and says ``runner is not on PATH and must be installed, so run `ljos onboard --harness runner-with-a-command`.``
 That is the command to run after the program is installed, and this
 command exits 1. The skill line can still be ``ok``.
 The example file also passes ``XDG_RUNTIME_DIR`` for a runner that rebuilds its
@@ -204,6 +204,8 @@ Seat a shell-only agent
 Example Host runs shell commands on a Linux box. It is not an MCP runner and
 it has no command hook, so the env file names its seat.
 
+.. BEGIN ljos-sample shell-hook
+
 .. code:: console
 
    $ ljos onboard --harness example-host --skills ~/.example-host/skills
@@ -214,6 +216,8 @@ it has no command hook, so the env file names its seat.
    label prompt-origin: not stored as the person's words (parent process is `bash`,
    not a known runner)
    $ ljos policy -- git push --force
+
+.. END ljos-sample shell-hook
 
 The label is the shell that ran the pipe. Bash is not a known runner, so the prompt is not stored as the person's words.
 ``--skills DIR`` writes the protocol there. ``ljos onboard --harness shell --skills DIR``

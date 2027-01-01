@@ -1,12 +1,11 @@
+.. [[[cog import ljos_version as v; v.lines("", ":description: A plan is how a seat opens a day's work: one parent, an ordered checklist, and the next unfinished item. This page installs ljos, stores a lesson, opens that plan, and puts a second seat on a ticket. It describes ljos {version}.", ":cover: https://leidarljos.github.io/ljos/_static/og.png", "", "A plan is how a seat opens a day's work: one parent, an ordered checklist, and the next unfinished item. This page installs ljos, stores a lesson, opens that plan, and puts a second seat on a ticket. It describes ljos {version}.", "")]]]
+
 :description: A plan is how a seat opens a day's work: one parent, an ordered checklist, and the next unfinished item. This page installs ljos, stores a lesson, opens that plan, and puts a second seat on a ticket. It describes ljos 1.4.0.
 :cover: https://leidarljos.github.io/ljos/_static/og.png
 
-===============
-Getting started
-===============
-
-
 A plan is how a seat opens a day's work: one parent, an ordered checklist, and the next unfinished item. This page installs ljos, stores a lesson, opens that plan, and puts a second seat on a ticket. It describes ljos 1.4.0.
+
+.. [[[end]]]
 
 Do the sections in order. They install ljos, store a lesson, search it, and open a day's work as a plan.
 The last section puts a second seat on a single ticket. The how-to guides cover one task each after that.
@@ -51,7 +50,7 @@ When the install stops
 The script names the cause and the command that fixes it.
 
 - There is no network, or the release download fails. Check the connection and run ``sh install.sh`` again. A version you name is ``sh install.sh --version VER``. Archives already on disk are ``sh install.sh --asset-dir DIR``.
-- The OS or CPU is not Linux or macOS on x86\ :sub:`64` or aarch64. The script prints one line naming those systems and ``cargo install --locked`` for the seat programs. On Windows, run the script inside WSL.
+- The OS or CPU is not Linux or macOS on x86_64 or aarch64. The script prints one line naming those systems and ``cargo install --locked`` for the seat programs. On Windows, run the script inside WSL.
 - ``curl`` or ``wget``, ``tar``, or ``sha256sum`` is missing. On macOS the checksum tool is ``shasum``. The script names the missing tool. Install it and run ``sh install.sh`` again. Programs already unpacked are ``sh install.sh --from-dir DIR``.
 - A checksum does not match, or the download stops early. The script stops, deletes the partial file, and says to run ``sh install.sh`` again.
 - The install directory is not writable.
@@ -110,10 +109,10 @@ The tracker commits each change, so git needs an identity:
    $ git config --global user.name "Your Name"
    $ git config --global user.email "you@example.com"
    $ ljos doctor
-   warn    seat source no seat is set; reads use every seat, so run `export LJOS_SEAT=NAME`.
-   info    encoder not installed. Search matches words, so run `cargo install --locked packset-embed`.
-   info    sitting gate    not active here: no agent runner is above this shell, so the person's git is not gated; under one, a push onto a protected branch warns until its ticket has a settled consensus
-   ok  config  no ljos.toml key and no LJOS_ variable is set; defaults stand
+   warn	seat source	no seat is set; reads use every seat, so run `export LJOS_SEAT=NAME`.
+   info	encoder	not installed. Search matches words, so run `cargo install --locked packset-embed`.
+   info	sitting gate	not active here: no agent runner is above this shell, so the person's git is not gated; under one, a push onto a protected branch warns until its ticket has a settled consensus
+   ok	config	no ljos.toml key and no LJOS_ variable is set; defaults stand
    ljos needs action: 1 row needs action. Optional extras: `ljos doctor --all`.
 
 Without those two commands, ``ljos doctor`` adds a ``warn`` row named ``git identity`` naming them, and a tracker write is refused with the same two commands.
@@ -126,7 +125,9 @@ The ``sitting-gate`` row follows that. With no agent runner above the shell the 
 Under a runner the same row names the seat, the ticket it sits on, the branches the push check covers, ``develop`` and ``main``, and the quorum.
 A fresh tracker has no seat list, so that quorum is 2. When ``vissue.toml`` lists one active seat, that seat decides the push only when its single ballot is a go; ``revise``, ``reject``, ``block`` and ``hold`` do not settle the push, so it warns and runs.
 A ``warn`` or ``no`` row names anything that still needs action. The summary counts those rows and does not call ljos ready while any remain. A ready line appears only when no row needs action. The config row is always printed. With nothing set it says the defaults apply. A missing ``ljos.toml`` is not a warning; those defaults cover it. ``ljos doctor --fix`` writes that file when asked, and the file sets no keys. The next command is still ``ljos remember``. Add ``--all`` to see every row.
-``ljos doctor --all`` also prints the optional ``git hooks`` row. When ``core.hooksPath`` is unset, that row ends with :literal:`, so run \`ljos git-hooks install\`.` It stays outside the short report and its action-row count.
+``ljos doctor --all`` also prints the optional ``git hooks`` row. When ``core.hooksPath`` is unset, that row ends with ``, so run `ljos git-hooks install`.`` It stays outside the short report and its action-row count.
+
+Two sessions of one runner do not share a seat. With ``LJOS_SEAT`` unset, Claude Code, Codex and Cursor each take a name from the session id in this process, such as ``claude-k3j9x0a1b2``. An id that exists only on a parent does not count. Mail, claims and notes use that name, so one session can write to the other. Search and recall still read the whole runner: a lesson stored by one session is there for the next. Set ``LJOS_SEAT`` to a name of your own when the sessions should be one seat. ``ljos seat`` prints the name and where it came from. The how-to :doc:`Run two agents on one repository <howto-agents>` walks that case.
 
 To install by hand, with ``cargo-binstall`` already on ``PATH``, or to see what onboarding would write:
 
@@ -153,6 +154,8 @@ Trust it again after an upgrade rewrites one.
 A lesson and a search
 =====================
 
+.. BEGIN ljos-sample tutorial-search
+
 .. code:: console
 
    $ ljos remember "The lexical default is BM25+. It beat BM25 by two points on turns."
@@ -172,11 +175,15 @@ A lesson and a search
      The lexical default is BM25+. It beat BM25 by two points on turns.
      place 1, 2 of 2 checks, id a6ae2751
 
+.. END ljos-sample tutorial-search
+
 The id and the review time are the ones that run printed. ``ljos show a6ae2751`` opens that memory. A ``local:`` id opens the same way. The name is the login name. This sample's login is ada.
 That line is printed on the first write that had to pick a seat. A later write in the same place does not print it again. A conversation that already has a seat record writes as that seat and does not print the line.
 Typed at a terminal, the search row says ``lesson, today``.
 With no terminal, a script or cron as well as a runner, the same row says ``lesson, from an agent``.
-A container, a CI runner, ``setsid``, or a parent process that carries a runner's variables is that same case: no login terminal was found, or a runner was detected. ``ljos remember`` still stores the lesson as an agent's, and it prints one sentence, :literal:`stored from an agent because no terminal was found or a runner was detected; typing \`ljos remember\` in your own login terminal stores it as yours.` The search row stays ``lesson, from an agent``. Run the same command from your own login terminal when the row should say ``lesson, today``. An agent is not treated as that person.
+A container, a CI runner, ``setsid``, or a parent process that carries a runner's variables is that same case: no login terminal was found, or a runner was detected. ``ljos remember`` still stores the lesson as an agent's, and it prints one sentence, ``stored from an agent because no terminal was found or a runner was detected; typing `ljos remember` in your own login terminal stores it as yours.`` The search row stays ``lesson, from an agent``. Run the same command from your own login terminal when the row should say ``lesson, today``. An agent is not treated as that person.
+
+.. BEGIN ljos-sample tutorial-script
 
 .. code:: console
 
@@ -199,6 +206,8 @@ A container, a CI runner, ``setsid``, or a parent process that carries a runner'
      The lexical default is BM25+. It beat BM25 by two points on turns.
      place 1, 2 of 2 checks, id a6ae2751
 
+.. END ljos-sample tutorial-script
+
 A preference stored at that terminal is ``preference, today``.
 With no terminal, a script or cron as well as a runner, the preference row is ``preference, from an agent, not checked``.
 Search matches words when the encoder is absent. ``ljos search fusing`` finds a preference that contains that word.
@@ -207,7 +216,9 @@ When the encoder ranked the page and the tracker orders it, closer rows come fir
 The default line says whether the printed rows matched by meaning, words, or both. ``--explain`` names CombMNZ, MMR and FSRS.
 0.66 is the line the prompt hook uses for a hit the encoder lists at the top. The default floor then needs 0.80 for another seat when no distinctive word is shared; this seat's own no-word row still stays at 0.66 when it is that first hit.
 A weaker cross-seat hit does not fill a short list. At the default floor, another seat's row fills that list when it covers at least half the terms the score rule counts, rounded up, and it either names the subject or shares a topic word and is filed on the current ticket's project or a project the query names. A later row that shares only ``test`` and ``error``, only ``pr`` and ``ci``, or only ``0.13.8`` does not fill the list. Filing that row on the project does not put it back. When those were the only rows, the line is ``Nothing relevant was found.`` A match-mode line is not printed on that empty page.
-A busy pack is asked again for ``LJOS_SEARCH_BUSY_WAIT`` seconds (2 when unset, ``0`` does not wait), following ``Retry-After`` or a JSON ``retry_ms``, and a writer that becomes free still ranks by meaning. When that wait runs out, search ranks by words, keeps a hit naming the subject, and prints one line on stderr, :literal:`Memory is busy, so these results are ranked by words. If this persists, run \`ljos doctor\`.` The fallback also runs when packsetd sheds the read, or when ``/v1/search`` takes longer than ``LJOS_SEARCH_BUSY_WAIT`` or the 3 second warm budget, whichever is longer. Set ``LJOS_SEARCH_BUSY_WAIT`` to a larger whole number of seconds to wait longer. ``PACKSET_EMBED_QUERY_WAIT_MS`` sets how long a search on packsetd waits for its embed encoder; that setting is in packset 0.20.0 and later. ``--explain`` names that wait when the search fell back as busy. A writer that has not opened, or is not running, gets the same line with ``starting`` or ``not running``. The words come from the listing a hook last kept on this machine and this seat's memory slot. That listing is the one kept for this seat, and a listing kept under a token is read only by a command that carries that token now. A row of another seat, or one whose source carries a credential, is left out. The files are kept with mode 0600 in a directory of mode 0700. A kept file is read only when it is a plain file of this user, with one name, that no other user can write, in a directory of this user that no other user can write, and a link is not followed. Each directory above that one, up to ``$HOME`` or from ``/`` when it is outside ``$HOME``, must be owned by this user or root and not writable by a group or another user unless it is sticky as ``/tmp`` is. A link on that way, a linked ``XDG_DATA_HOME`` among them, is followed only when this user or root owns it and the directories it leads through pass the same rule; otherwise the listing is neither read nor kept. A hook that finds that directory writable by a group or another user takes those bits off, and one that finds a link or another user's directory keeps nothing there. A hook reads its kept listing only when the file names this seat. A workspace name with a dot or a slash has a file of its own. The tracker's kept and attempt rows of another seat are not found, and a file there is read only when it is a plain file that not every user can write. A search, ``ljos show``, ``ljos forget`` and ``ljos memory integrate`` read the slot's index and kept rows, and forget and integrate its receipts and watermark, only when the file has one name and no directory from the slot down to it is a link, so a pipe or a link there is passed over at once. ``ljos recall`` and ``ljos sitting`` print the line once as well. When no words match on a busy writer, the command exits 1.
+A busy pack is asked again for ``LJOS_SEARCH_BUSY_WAIT`` seconds (2 when unset, ``0`` does not wait), following ``Retry-After`` or a JSON ``retry_ms``, and a writer that becomes free still ranks by meaning. When that wait runs out, search ranks by words, keeps a hit naming the subject, and prints one line on stderr, ``Memory is busy, so these results are ranked by words. If this persists, run `ljos doctor`.`` The fallback also runs when packsetd sheds the read, or when a warm ``/v1/search`` takes longer than ``LJOS_SEARCH_BUSY_WAIT`` or the 3 second warm budget, whichever is longer. A cold encoder, including one packsetd stopped while idle, gets ``LJOS_SEARCH_WAIT`` seconds on top of the warm budget. When that runs out, the line says ``Memory is warming up`` and not ``Memory is busy``. Set ``LJOS_SEARCH_BUSY_WAIT`` to a larger whole number of seconds to wait longer. ``PACKSET_EMBED_QUERY_WAIT_MS`` sets how long a search on packsetd waits for its embed encoder; that setting is in packset 0.20.0 and later. ``--explain`` names that wait when the search fell back as busy. A writer that has not opened, or is not running, gets the same line with ``starting`` or ``not running``. The words come from the listing a hook last kept on this machine and this seat's memory slot. That listing is the one kept for this seat, and a listing kept under a token is read only by a command that carries that token now. A row of another seat, or one whose source carries a credential, is left out. The files are kept with mode 0600 in a directory of mode 0700. A kept file is read only when it is a plain file of this user, with one name, that no other user can write, in a directory of this user that no other user can write, and a link is not followed. Each directory above that one, up to ``$HOME`` or from ``/`` when it is outside ``$HOME``, must be owned by this user or root and not writable by a group or another user unless it is sticky as ``/tmp`` is. A link on that way, a linked ``XDG_DATA_HOME`` among them, is followed only when this user or root owns it and the directories it leads through pass the same rule; otherwise the listing is neither read nor kept. A hook that finds that directory writable by a group or another user takes those bits off, and one that finds a link or another user's directory keeps nothing there. A hook reads its kept listing only when the file names this seat. A workspace name with a dot or a slash has a file of its own. The tracker's kept and attempt rows of another seat are not found, and a file there is read only when it is a plain file that not every user can write. A search, ``ljos show``, ``ljos forget`` and ``ljos memory integrate`` read the slot's index and kept rows, and forget and integrate its receipts and watermark, only when the file has one name and no directory from the slot down to it is a link, so a pipe or a link there is passed over at once. ``ljos recall`` and ``ljos sitting`` print the line once as well. When no words match on a busy writer, the command exits 1.
+
+.. BEGIN ljos-sample tutorial-prefer
 
 .. code:: console
 
@@ -224,6 +235,8 @@ A busy pack is asked again for ``LJOS_SEARCH_BUSY_WAIT`` seconds (2 when unset, 
    preference, today
      CombMNZ over RRF for fusing two ballots.
      place 1, 2 of 2 checks, id f8b725a9
+
+.. END ljos-sample tutorial-prefer
 
 ``ljos due`` lists claims when their review time arrives. A claim you stop reviewing sinks in search.
 The how-to :doc:`Keep memory current <howto-memory>` is the review clock, ``ljos graded`` and ``ljos forget``.
@@ -244,9 +257,7 @@ The id is the only line on standard output, so ``id=$(LJOS_SEAT=alice ljos file 
 The heading, path and next command are on standard error. A commit that landed is not printed. ``ljos file --verbose`` prints it. A refusal is still printed. The id in the heading is the same one.
 The ``file:`` line is the absolute path. ``/home/you`` above names the home directory.
 Under a runner that already recorded a seat, ljos names both and writes as ``LJOS_SEAT``.
-
-Two sessions of one runner do not share a seat. With ``LJOS_SEAT`` unset, Claude Code, Codex and Cursor each take a name from the session id in this process, such as ``claude-k3j9x0a1b2``. An id that exists only on a parent does not count. Mail, claims and notes use that name, so one session can write to the other. Search and recall still read the whole runner: a lesson stored by one session is there for the next. Set ``LJOS_SEAT`` to a name of your own when the sessions should be one seat. ``ljos seat`` prints the name and where it came from. The how-to :doc:`Run two agents on one repository <howto-agents>` walks that case.
-With no git identity the heading is still written, and the last line is :literal:`The tracker commit was refused: Author identity unknown. Set it with \`git config --global user.name "Your Name"` and \`git config --global user.email "you@example.com"\`, then run the command again.`
+With no git identity the heading is still written, and the last line is ``The tracker commit was refused: Author identity unknown. Set it with `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`, then run the command again.``
 ``ljos doctor`` then warns that the issue file is uncommitted.
 
 The file is Org. ``vissue show demo-2f5j`` prints the heading, and the tracker repository is the one ``ljos doctor --all`` names under ``tracker``.
@@ -278,7 +289,7 @@ A plan files one parent and its checklist in a single tracker commit, claims the
 
 ``ljos ready`` without ``--mine`` prints the first 20 open tickets, headed ``ready  shown X of Y``, and ends a truncated page with a hint naming ``--limit``, ``--all``, ``-p``, ``--unclaimed`` and ``--mine``. It omits the hint when every ticket fits.
 This seat's claims come first, then unclaimed work by priority and recent activity, then other seats' claims, with long-stale claims last.
-``ljos claim`` with no id claims the first ready ticket in ``ljos ready`` order that no other seat holds, and the first claim creates the claim graph. After ``ljos file "Pick a codec" -p demo``, that claim takes the ticket just filed. A seat that already holds a ready ticket is refused, and the refusal names how to finish or release it. When no ticket is left, the line is :literal:`claim: no ticket is ready on this seat, so file one with \`ljos file "TITLE" -p PROJECT\``.
+``ljos claim`` with no id claims the first ready ticket in ``ljos ready`` order that no other seat holds, and the first claim creates the claim graph. After ``ljos file "Pick a codec" -p demo``, that claim takes the ticket just filed. A seat that already holds a ready ticket is refused, and the refusal names how to finish or release it. When no ticket is left, the line is ``claim: no ticket is ready on this seat, so file one with `ljos file "TITLE" -p PROJECT` ``.
 ``--all`` prints every ticket, and ``--limit N`` prints N.
 
 ``ljos list`` and ``ljos ls`` are the same command. They take the same flags, including ``-p PROJECT``, and print the same page.
@@ -316,6 +327,8 @@ The line goes to stderr and the exit status is 1. It names ``ljos send``. TIME i
 The same refusal over ``ljos mcp`` starts with ``label claim-conflict:``.
 Bob can file another ticket. To help on this one, bob writes a note.
 
+.. BEGIN ljos-sample tutorial-timeline
+
 .. code:: console
 
    $ LJOS_SEAT=alice ljos note demo-2f5j "the codec is one file"
@@ -337,6 +350,8 @@ Bob can file another ticket. To help on this one, bob writes a note.
      note: [unverified 0123456789abcdef] the codec is one file
      | [end 0123456789abcdef]
 
+.. END ljos-sample tutorial-timeline
+
 ``ljos timeline`` prints the ticket's rows oldest first.
 The note is one row: ``note: [unverified HASH]`` the text ``[end HASH]``. The hash is the fence. The text inside is tracker text from the ticket.
 A row that does not fit wraps. The next line starts with ``|`` and keeps ``[end HASH]`` whole.
@@ -345,6 +360,8 @@ A row that does not fit wraps. The next line starts with ``|`` and keeps ``[end 
 
 Both seats can vote. From one shell each name counts, and ``ljos consensus`` names both ballots:
 
+..
+   # proseguard:off
 .. code:: console
 
    $ LJOS_SEAT=alice ljos vote demo-2f5j --for keep --used none
@@ -384,6 +401,9 @@ Both seats can vote. From one shell each name counts, and ``ljos consensus`` nam
        alice                    0.500
        bob                      0.500
      holds: keep (1.000 of the group's weight)
+
+..
+   # proseguard:on
 
 The first line is the verdict: which option the ballots pick, and whether that clears a push onto ``develop`` or ``main``. ``push cite`` and ``protected push`` are the same checks in full.
 From one shell the two names both count, and those two clear the protected-branch check.

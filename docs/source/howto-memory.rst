@@ -37,7 +37,7 @@ number, is one pause when it is longer than the growing pause and still fits
 in the time left in that bound.
 Words in the body are not that signal. A lesson that is not public is written to
 ``~/.local/state/ljos/note-queue.jsonl`` before the pack is called, so a
-busy or absent pack does not drop it. A public lesson is not queued. When the pack is busy the command exits 1 and prints :literal:`Nothing was stored. Run \`ljos remember\` again.` When the pack does not answer the command exits 1 and prints :literal:`remember: the pack did not take it, and a public lesson is not queued. Run \`ljos remember --public\` again.` When the pack stays busy, a lesson that is not public
+busy or absent pack does not drop it. A public lesson is not queued. When the pack is busy the command exits 1 and prints ``Nothing was stored. Run `ljos remember` again.`` When the pack does not answer the command exits 1 and prints ``remember: the pack did not take it, and a public lesson is not queued. Run `ljos remember --public` again.`` When the pack stays busy, a lesson that is not public
 exits 0 and prints ``Queued; indexing waits for the pack.`` A later
 ljos command sends the copy, and it stays queued if ljos is not run again. A second send does not
 store another lesson. The queued copy keeps the ``--valid-from`` and ``--valid-to`` window. A send that returns a different atom leaves that row queued and prints one warning.

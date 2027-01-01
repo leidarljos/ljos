@@ -80,7 +80,9 @@ The title is the fixed text ``Project handbook``. ``--title`` replaces it, and a
 title that reads as private refuses the export. A heading comes from a marked
 item or from a fixed word, never from an unmarked ticket, lesson or workflow.
 
-::
+.. BEGIN ljos-sample handbook
+
+.. code:: console
 
    $ ljos handbook --project kiln --tree kiln-a --title "Kiln release notes" --out -
    #+title: Kiln release notes
@@ -112,6 +114,8 @@ item or from a fixed word, never from an unmarked ticket, lesson or workflow.
    * Workflows
    ** Release train
    - [[file:release.org][release.org]]
+
+.. END ljos-sample handbook
 
 Policies are the marked preferences and command rules of the project.
 
@@ -152,7 +156,8 @@ no file and no output, prints one line for each refused item, and exits 1:
    handbook: nothing was written, because 1 marked item is not public-safe
 
 Each line names the kind and the id of the item and one class: ``term``,
-``seat``, ``path``, ``secret``, ``address``, ``email``, ``org-markup`` or ``character``. The text that
+``seat``, ``path``, ``secret``, ``address``, ``email``, ``org-markup`` or
+``character``. The text that
 matched is never printed. An id that reads as private is shown as
 ``id withheld``. Nothing is redacted, and an existing ``--out`` file is left as
 it was. Reword or unmark the item and run the command again. The export does
@@ -171,8 +176,8 @@ directly from one canonical copy of the text. Their context checks distinguish
 a version such as ``3.12.3`` or a number such as ``139.1`` from an address. This
 is the same canonical reading that ``ljos workflow render`` uses. One layer of
 percent, HTML (numeric and named),
-``\u``, ``\x`` and quoted-printable escapes is decoded. The decoded text is put
-through NFKD, zero-width and bidi controls are removed, every Unicode line
+``\u``, ``\x`` and quoted-printable escapes is decoded. The decoded text is
+put through NFKD, zero-width and bidi controls are removed, every Unicode line
 break is read as a line break and every space separator as a space. The screen
 scans each line, and then lines joined across an ordinary wrap for paths,
 email addresses, secrets and terms. It does not join an escape such as ``%2``
@@ -181,10 +186,10 @@ on one line and ``F`` on the next.
 The public character set is the backstop for odd characters. A character
 outside it, written or decoded from an escape, is refused as ``character``,
 with no placeholder. The set is printable ASCII, the line break, and the
-non-ASCII characters used by these docs: ``·``, ``é``, ``ð``, ``ó``, ``ʼ``, ``…`` and
-``−``. A base letter with combining marks counts as the letter it composes to.
-``ljos workflow render`` calls the same classifier and therefore refuses the
-same text.
+non-ASCII characters used by these docs: ``·``, ``é``, ``ð``, ``ó``, ``ʼ``,
+``…`` and ``−``. A base letter with combining marks counts as the letter it
+composes to. ``ljos workflow render`` calls the same classifier and therefore
+refuses the same text.
 
 A credential is refused when a name such as ``token``, ``secret``, ``password``,
 ``api_key`` or ``Authorization`` is followed by ``=`` or ``:``, with any spaces

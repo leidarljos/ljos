@@ -1,4 +1,4 @@
-:description: Define a versioned Org skeleton, file one ticket per step, and close the release on a deed plus a ship consensus.
+:description: Define a versioned Org skeleton, file one ticket per step, and close the release on a deed plus a release consensus.
 :cover: https://leidarljos.github.io/ljos/_static/og.png
 
 =====================================
