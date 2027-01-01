@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "ljos-docs",
+      "type": "skill-md",
+      "description": "Look up ljos seat CLI verbs, MCP tools, playbooks, panels, and five-habitat protocol documentation.",
+      "url": "https://leidarljos.github.io/ljos/.well-known/agent-skills/ljos-docs/SKILL.md",
+      "digest": "sha256:8352e66b380c6679531f8d4ab558a0822c8fb859c39fb78c0390090c5c90aeb6"
+    }
+  ]
+}

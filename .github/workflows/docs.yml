@@ -60,10 +60,13 @@ jobs:
         if: github.ref == 'refs/heads/main'
         with:
           enablement: true
-      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+      - name: Stage .well-known and .nojekyll
+        run: cp -a docs/source/_extra/. docs/build/
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.ref == 'refs/heads/main'
         with:
           path: docs/build
+          include-hidden-files: true
   deploy:
     needs: build
     if: github.ref == 'refs/heads/main'
