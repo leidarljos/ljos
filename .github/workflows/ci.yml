@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
     # A tag push runs the identity job only.
     tags: ['**']
   pull_request:
@@ -12,12 +12,10 @@ on:
 permissions:
   contents: read
 
-# A group holds one running and one pending run, and a newer pending run
-# cancels the older one even with cancel-in-progress off. So each branch
-# and tag push has a group of its own, keyed by its sha, and runs to the
-# end. A pull request keeps one group, where a new push cancels the last.
+# Cancel superseded pull request runs while preserving every push run on main
+# or a tag under its own sha group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'tip' || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
