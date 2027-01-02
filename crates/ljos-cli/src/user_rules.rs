@@ -25,6 +25,10 @@ use super::Rule;
 /// How much of the preface a brief or a hook will carry.
 pub const PREFACE_BUDGET: usize = 1200;
 
+/// Days an unratified agent-written user rule lives before expiring.
+/// Person-written rules and operator-granted allow overrides never expire.
+pub const AGENT_RULE_TTL_DAYS: u64 = 14;
+
 /// Handles and names a guard matches. The prose of the rule is not read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct People {
@@ -36,9 +40,11 @@ pub struct People {
     pub names: Vec<String>,
 }
 
-/// One standing rule. `due_at` is never written. A sweep drops a row only
-/// when that field is present and already past, which a row this module
-/// writes is not.
+/// One standing rule. Person-written rules, promoted rules, and
+/// operator-granted allow overrides carry no `due_at` and never decay.
+/// Unratified rows written under an agent runner (`basis = "agent"`) carry a
+/// [`AGENT_RULE_TTL_DAYS`] `due_at` so they expire unless the person ratifies
+/// them via `ljos prefer --user --review --keep`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRule {
     pub id: String,
@@ -79,8 +85,9 @@ pub struct UserRule {
     /// record under `from` that hashes otherwise is another lesson.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lesson_hash: Option<String>,
-    /// Absent on every row the commands write. Present only so a sweep can
-    /// drop a row that was given a review date by hand.
+    /// Expiry instant (RFC 3339 UTC) for unratified agent-written rows or
+    /// rows given a review date by hand. Absent on person-written, promoted,
+    /// and granted rows; cleared when the person ratifies an agent row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_at: Option<String>,
     /// The owner's quoted yes for an allow override carried from chat.
@@ -660,10 +667,20 @@ fn fresh(text: &str, reason: &str, from: Option<String>) -> Result<UserRule> {
     })
 }
 
+fn agent_rule_due_at() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .saturating_add(AGENT_RULE_TTL_DAYS * 86_400);
+    super::utc_at(secs)
+}
+
 /// Write one prose rule, from any caller. It is not also posted to the
 /// seat pack. The row's `basis` is the label: the person's when they typed
 /// it or it is in the prompt the hook kept, else the agent's, which `ljos
-/// rules` lists as unverified.
+/// rules` lists as unverified and expires after [`AGENT_RULE_TTL_DAYS`] days
+/// unless the person ratifies it via `ljos prefer --user --review --keep`.
 ///
 /// # Errors
 ///
@@ -675,8 +692,12 @@ pub fn write_preference(
     deny_mention: &People,
     deny_reply_to: &People,
 ) -> Result<UserRule> {
+    let basis = super::Basis::of_typed(text);
     let mut rule = fresh(text, reason, None)?;
-    rule.basis = Some(super::Basis::of_typed(text).as_str().to_string());
+    rule.basis = Some(basis.as_str().to_string());
+    if basis == super::Basis::Agent {
+        rule.due_at = Some(agent_rule_due_at());
+    }
     rule.deny_mention = clean_people(deny_mention)?;
     rule.deny_reply_to = clean_people(deny_reply_to)?;
     append(rule)
@@ -702,6 +723,9 @@ pub fn write_argv(rule: &Rule, basis: super::Basis) -> Result<UserRule> {
     row.pattern = Some(rule.pattern.trim().to_string());
     row.verdict = Some(rule.verdict.clone());
     row.basis = Some(basis.as_str().to_string());
+    if basis == super::Basis::Agent {
+        row.due_at = Some(agent_rule_due_at());
+    }
     append(row)
 }
 
@@ -953,15 +977,20 @@ pub fn to_value(rule: &UserRule) -> Value {
 
 /// Text lines for `ljos rules`, empty when there are none. A row held
 /// from before a basis was kept is listed apart from a promoted rule the
-/// pack does not confirm, which is unverified, with why.
+/// pack does not confirm, which is unverified, with why. Expired rows are
+/// omitted.
 #[must_use]
 pub fn format_list() -> String {
     let Ok(rules) = load() else {
         return String::new();
     };
+    let now = super::now_utc();
     let (mut persons, mut granted, mut held, mut unverified) =
         (String::new(), String::new(), String::new(), String::new());
     for rule in &rules {
+        if is_due(rule, &now) {
+            continue;
+        }
         let law = match (&rule.verdict, &rule.pattern) {
             (Some(verdict), Some(pattern)) => format!("{verdict}\t{pattern}\t"),
             _ => String::new(),
@@ -1019,13 +1048,18 @@ fn omission(left: usize) -> String {
 /// rule the person confirmed.
 #[must_use]
 pub fn preface() -> String {
+    let now = super::now_utc();
     let rules = load().unwrap_or_default();
     let standing: Vec<UserRule> = rules
         .iter()
-        .filter(|rule| persons_rule(rule))
+        .filter(|rule| !is_due(rule, &now) && persons_rule(rule))
         .cloned()
         .collect();
-    let held: Vec<UserRule> = rules.iter().filter(|rule| is_held(rule)).cloned().collect();
+    let held: Vec<UserRule> = rules
+        .iter()
+        .filter(|rule| !is_due(rule, &now) && is_held(rule))
+        .cloned()
+        .collect();
     render_preface(&standing, &held, PREFACE_BUDGET)
 }
 
@@ -1158,22 +1192,49 @@ pub fn review_sentence(n: usize) -> String {
     )
 }
 
-/// List the user rules the upgrade held back.
+/// An unratified rule written under an agent runner (`basis = "agent"`),
+/// not an operator-granted allow override, not promoted from a lesson,
+/// and not yet expired at `now`.
+fn is_pending_agent(rule: &UserRule, now: &str) -> bool {
+    !rule.deleted
+        && rule.from.is_none()
+        && rule.grant.is_none()
+        && rule.basis.as_deref() == Some(super::Basis::Agent.as_str())
+        && !is_due(rule, now)
+}
+
+/// List the user rules awaiting review: rows held from before `basis` was
+/// kept and live unratified agent-written rows.
 ///
 /// # Errors
 ///
 /// The user-rule file cannot be read.
 pub fn review_list() -> Result<String> {
     note_cutoff();
+    let now = super::now_utc();
     let rules = load()?;
-    let held: Vec<&UserRule> = rules.iter().filter(|rule| is_held(rule)).collect();
-    if held.is_empty() {
-        return Ok("no older user rules await review\n".to_string());
+    let pending: Vec<&UserRule> = rules
+        .iter()
+        .filter(|rule| is_held(rule) || is_pending_agent(rule, &now))
+        .collect();
+    if pending.is_empty() {
+        return Ok("no user rules await review\n".to_string());
     }
-    let mut out = format!("{}\n", review_sentence(held.len()));
-    for rule in held {
+    let mut out = format!(
+        "{} user rule{} await{} review (`ljos prefer --user --review`)\n",
+        pending.len(),
+        if pending.len() == 1 { "" } else { "s" },
+        if pending.len() == 1 { "s" } else { "" },
+    );
+    for rule in pending {
+        let tag = if is_held(rule) { "held" } else { "agent" };
+        let expires = rule
+            .due_at
+            .as_deref()
+            .map(|due| format!("  expires {due}"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "{}  {}  {}\n  ljos prefer --user --review --keep {}\n",
+            "{}  [{tag}]  {}{expires}  {}\n  ljos prefer --user --review --keep {}\n",
             rule.id,
             rule.written_at,
             one_line(&rule.text),
@@ -1183,23 +1244,22 @@ pub fn review_list() -> Result<String> {
     Ok(out)
 }
 
-/// Keep one held user rule, from any caller. The keep's basis is
-/// [`super::Basis::of_rule`]: the person's at a terminal of their own, else
-/// the agent's, which `ljos rules` lists as unverified. The person can
-/// still keep a rule an agent kept. `updated_at` moves, so a sync keeps
-/// this copy.
+/// Keep one user rule awaiting review (a held pre-cutoff row, or for the
+/// person at their own terminal, any live unratified agent-written row).
+/// Ratifying as the person promotes `basis` to `person` and clears `due_at`.
+/// Keeping a held row under a runner marks it as the agent's review with
+/// an expiry TTL. `updated_at` moves, so a sync keeps this copy.
 ///
 /// # Errors
 ///
-/// The id is not a held user rule, or the file cannot be written.
+/// The id is not a user rule awaiting review, or the file cannot be written.
 pub fn keep_held(id: &str) -> Result<String> {
     note_cutoff();
+    let now = super::now_utc();
     let basis = super::Basis::of_rule();
     let open = |rule: &UserRule| {
-        is_held(rule)
-            || (basis == super::Basis::Person
-                && rule.basis.as_deref() == Some(super::Basis::Agent.as_str())
-                && from_before_cutoff(rule))
+        !rule.deleted
+            && (is_held(rule) || (basis == super::Basis::Person && is_pending_agent(rule, &now)))
     };
     let mut rules = read_all()?;
     let ids: Vec<String> = rules
@@ -1209,10 +1269,14 @@ pub fn keep_held(id: &str) -> Result<String> {
         .collect();
     let id = super::resolve_short_id("prefer", id.trim(), &ids)?;
     let Some(rule) = rules.iter_mut().find(|rule| rule.id == id && open(rule)) else {
-        bail!("prefer: {id} is not an older user rule awaiting review");
+        bail!("prefer: {id} is not a user rule awaiting review");
     };
     rule.basis = Some(basis.as_str().to_string());
-    rule.updated_at = super::now_utc();
+    rule.due_at = match basis {
+        super::Basis::Person => None,
+        super::Basis::Agent => Some(agent_rule_due_at()),
+    };
+    rule.updated_at = now;
     let shown = match basis {
         super::Basis::Person => format!("user rule {}\tkept\t{}\n", rule.id, rule.text),
         super::Basis::Agent => format!(
@@ -1221,6 +1285,7 @@ pub fn keep_held(id: &str) -> Result<String> {
         ),
     };
     store(&rules)?;
+    sync_after_write();
     Ok(shown)
 }
 
@@ -1432,10 +1497,12 @@ pub fn allows(line: &str) -> Option<UserRule> {
     if line.trim().is_empty() {
         return None;
     }
+    let now = super::now_utc();
     let rules = load().ok()?;
     let cues = super::LineCues::of(line);
     rules.into_iter().find(|rule| {
         !rule.deleted
+            && !is_due(rule, &now)
             && rule.verdict.as_deref() == Some("allow")
             && (rule.basis.as_deref() == Some("person") || rule.grant.is_some())
             && rule
@@ -1451,8 +1518,12 @@ pub fn guard_line(line: &str) -> Option<Rule> {
     if line.trim().is_empty() {
         return None;
     }
-    let rules = match load() {
-        Ok(rules) => rules,
+    let now = super::now_utc();
+    let rules: Vec<UserRule> = match load() {
+        Ok(rules) => rules
+            .into_iter()
+            .filter(|rule| !is_due(rule, &now))
+            .collect(),
         Err(err) => {
             if posts_of(line).is_empty() {
                 return None;
@@ -1520,8 +1591,12 @@ fn guard_mcp(
     if !github_write(tool, server, command) && !cursor_http_mcp_write(tool, input) {
         return None;
     }
-    let rules = match load() {
-        Ok(rules) => rules,
+    let now = super::now_utc();
+    let rules: Vec<UserRule> = match load() {
+        Ok(rules) => rules
+            .into_iter()
+            .filter(|rule| !is_due(rule, &now))
+            .collect(),
         Err(err) => return Some(github_write_unchecked(&err)),
     };
     let post = mcp_fields(input, tool);
@@ -3569,5 +3644,141 @@ mod tests {
         );
         assert!(line.starts_with("User rules"), "{line}");
         assert!(line.contains("never post or reply to Alan"), "{line}");
+    }
+
+    #[test]
+    fn an_agent_written_user_rule_carries_ttl_and_expires_from_guards_and_sweep() {
+        let _env_read = crate::test_env_read_lock();
+        let (_lock, _dir) = isolated();
+        let now = super::super::now_utc();
+
+        // Person-written rule stays permanent with no due_at.
+        let person_rule = write_argv(
+            &Rule {
+                pattern: "echo permanent*".into(),
+                verdict: "deny".into(),
+                reason: "person standing rule".into(),
+            },
+            super::super::Basis::Person,
+        )
+        .unwrap();
+        assert!(person_rule.due_at.is_none());
+
+        // Agent-written argv and preference rules carry a 14-day due_at TTL.
+        let agent_argv = write_argv(
+            &Rule {
+                pattern: "echo transient*".into(),
+                verdict: "deny".into(),
+                reason: "agent transient rule".into(),
+            },
+            super::super::Basis::Agent,
+        )
+        .unwrap();
+        let argv_due = agent_argv
+            .due_at
+            .as_deref()
+            .expect("agent argv rule must carry due_at");
+        assert!(argv_due > now.as_str(), "due_at {argv_due} <= now {now}");
+
+        super::super::PERSON_AT_TERMINAL.with(|p| p.set(false));
+        let _runner = EnvVar::set("CLAUDECODE", "1");
+        let agent_pref = write_preference(
+            "agent-authored mention rule",
+            "agent noticed a preference",
+            &People {
+                handles: vec!["tempuser".into()],
+                names: vec![],
+            },
+            &People::default(),
+        )
+        .unwrap();
+        drop(_runner);
+        super::super::PERSON_AT_TERMINAL.with(|p| p.set(true));
+        assert_eq!(agent_pref.basis.as_deref(), Some("agent"));
+        assert!(
+            agent_pref
+                .due_at
+                .as_deref()
+                .is_some_and(|d| d > now.as_str()),
+            "{agent_pref:?}"
+        );
+
+        // Before expiry both agent rules still warn as unverified-rule.
+        let hit = guard_line("echo transient 1").expect("live agent argv rule fires");
+        assert_eq!(hit.pattern, "unverified-rule");
+        let mcp = r#"{"tool_name":"add_issue_comment","mcp_server_name":"github","tool_input":{"body":"cc @tempuser"}}"#;
+        let mcp_hit = guard_payload(mcp).expect("live agent mention rule fires");
+        assert_eq!(mcp_hit.pattern, "unverified-rule");
+
+        // Force both agent rows past expiry; guards and listing ignore them,
+        // while the person rule keeps firing and sweep drops only the expired rows.
+        let mut rows = read_all().unwrap();
+        for row in &mut rows {
+            if row.id == agent_argv.id || row.id == agent_pref.id {
+                row.due_at = Some("2020-01-01T00:00:00.000Z".into());
+            }
+        }
+        store(&rows).unwrap();
+
+        assert!(guard_line("echo transient 1").is_none());
+        assert!(guard_payload(mcp).is_none());
+        assert!(guard_line("echo permanent 1").is_some());
+        let listed = format_list();
+        assert!(!listed.contains("agent transient rule"), "{listed}");
+        assert!(!listed.contains("agent-authored mention rule"), "{listed}");
+        assert!(listed.contains("person standing rule"), "{listed}");
+
+        assert_eq!(sweep(&now).unwrap(), 2);
+        let remaining = load().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, person_rule.id);
+    }
+
+    #[test]
+    fn the_person_can_review_and_ratify_a_post_cutoff_agent_user_rule() {
+        let _env_read = crate::test_env_read_lock();
+        let (_lock, _dir) = isolated();
+        note_cutoff();
+
+        let agent_rule = write_argv(
+            &Rule {
+                pattern: "rm -rf /tmp/scratch*".into(),
+                verdict: "deny".into(),
+                reason: "keep scratch intact".into(),
+            },
+            super::super::Basis::Agent,
+        )
+        .unwrap();
+        assert_eq!(agent_rule.basis.as_deref(), Some("agent"));
+        assert!(agent_rule.due_at.is_some());
+
+        let listed = review_list().unwrap();
+        assert!(listed.contains(&agent_rule.id), "{listed}");
+        assert!(listed.contains("[agent]"), "{listed}");
+        assert!(listed.contains("expires "), "{listed}");
+
+        // A runner cannot ratify its own agent-written rule.
+        super::super::PERSON_AT_TERMINAL.with(|p| p.set(false));
+        let _runner = EnvVar::set("CLAUDECODE", "1");
+        assert!(keep_held(&agent_rule.id).is_err());
+        drop(_runner);
+        super::super::PERSON_AT_TERMINAL.with(|p| p.set(true));
+
+        // The person at their terminal ratifies it: basis becomes person and due_at clears.
+        let kept = keep_held(&agent_rule.id).unwrap();
+        assert!(kept.contains("\tkept\t"), "{kept}");
+        let stored = load().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].basis.as_deref(), Some("person"));
+        assert!(stored[0].due_at.is_none(), "{:?}", stored[0]);
+        assert!(
+            review_list()
+                .unwrap()
+                .contains("no user rules await review"),
+            "{}",
+            review_list().unwrap()
+        );
+        let hit = guard_line("rm -rf /tmp/scratch-1").unwrap();
+        assert_eq!(hit.pattern, "user-rule");
     }
 }

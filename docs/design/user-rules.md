@@ -32,11 +32,16 @@ already pulls and pushes.
 `LJOS_SEAT` and `PACKSET_WORKSPACE` do not change the path.
 The file is not a pack atom, so `due_of` and the pack sweep never see
 it.
-A row has no `due_at`.
+A person-written, promoted, or granted row has no `due_at`.
 A local sweep that drops only rows whose `due_at` is already past leaves
 an ordinary user rule in place, which is how a far-future timestamp is
 shown not to decay it.
 The row is never counted as due.
+An unratified row written under an agent runner (`basis = "agent"`, no
+grant) carries a 14-day `due_at` TTL so stale agent rules expire from
+guards and listings unless the person ratifies them with
+`ljos prefer --user --review --keep ID` (which promotes `basis` to
+`person` and clears `due_at`).
 Packset is the wrong store for this: a seat's pack is not shared with
 the other seats, and a pack atom takes a review date. deedar holds
 evidence, not standing rules.
