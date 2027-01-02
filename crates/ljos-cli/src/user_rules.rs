@@ -3778,7 +3778,7 @@ mod tests {
             "{}",
             review_list().unwrap()
         );
-        let hit = guard_line("rm -rf /tmp/scratch-1").unwrap();
+        let hit = guard_line("rm -rf /tmp/scratch/1").unwrap();
         assert_eq!(hit.pattern, "user-rule");
     }
 }
