@@ -190,11 +190,11 @@ fn a_public_mark_preserves_the_stored_claim_fields() {
         "text": text,
         "workspace": "hand",
         "issue": "kiln-42",
-        "valid_to": "2027-01-02T03:04:05Z",
+        "valid_to": "2037-01-02T03:04:05Z",
         "entities": [
             "project:kiln",
             "issue:kiln-42",
-            "valid_to:2027-01-02T03:04:05Z",
+            "valid_to:2037-01-02T03:04:05Z",
             "horizon:transient"
         ],
         "source": {
@@ -216,7 +216,7 @@ fn a_public_mark_preserves_the_stored_claim_fields() {
     for entity in [
         "project:kiln",
         "issue:kiln-42",
-        "valid_to:2027-01-02T03:04:05Z",
+        "valid_to:2037-01-02T03:04:05Z",
         "horizon:transient",
         MARK,
     ] {
