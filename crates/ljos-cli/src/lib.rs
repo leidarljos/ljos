@@ -19590,6 +19590,7 @@ thread_local! {
 /// failure noted inside one call still reaches the line that call prints.
 pub fn clear_encoder_latest() {
     ENCODER_LATEST.with(|cell| *cell.borrow_mut() = None);
+    clear_status_stamp();
 }
 
 fn note_encoder_status(status: &Value) {
@@ -19630,9 +19631,11 @@ fn failure_for_print(status: Option<&Value>) -> Option<String> {
 
 fn read_encoder_status() -> Option<Value> {
     let _quiet_retry = pack_link::NoTransientRetry::enter();
-    let status = pack().ok().and_then(|client| client.status(None).ok())?;
+    let client = pack().ok()?;
+    let status = client.status(None).ok()?;
     forget_encoder_restart(&status);
     note_encoder_status(&status);
+    note_status_stamp(client.base(), &status);
     Some(status)
 }
 
@@ -20588,6 +20591,7 @@ fn ranks_by_relevance(
     let Some(status) = serde_json::from_str::<Value>(&answer.body).ok() else {
         return false;
     };
+    note_status_stamp(&base, &status);
     let ranks = status
         .pointer("/search/ranks")
         .and_then(Value::as_array)
@@ -26701,6 +26705,8 @@ pub(crate) fn forget_atom_listings() {
     *RAW_SIDECAR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    STATUS_STAMP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    clear_status_stamp();
 }
 
 /// Token sidecars deferred when a listing was loaded without full-listing
@@ -71390,19 +71396,80 @@ pub fn row_is_raw_tab(line: &str) -> bool {
     line.matches('\t').count() >= 2
 }
 
+/// Generation counter incremented whenever a pack write invalidates cached
+/// `/v1/status` stamps on any thread.
+static STATUS_STAMP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Maximum age of a reused `/v1/status` stamp within one search call.
+const STATUS_STAMP_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct CachedStatusStamp {
+    generation: u64,
+    base: String,
+    at: std::time::Instant,
+    stamp: Option<(String, String)>,
+}
+
+thread_local! {
+    /// Latest `/v1/status` stamp observed on this thread during a search call,
+    /// reused by [`pack_cache_stamp`] so cache validation does not issue extra
+    /// `/v1/status` round-trips after [`read_encoder_status`] or
+    /// [`ranks_by_relevance`] already fetched it.
+    static LAST_STATUS_STAMP: std::cell::RefCell<Option<CachedStatusStamp>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn clear_status_stamp() {
+    LAST_STATUS_STAMP.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn status_stamp_from_value(st: &Value) -> Option<(String, String)> {
+    let ts = st
+        .get("last_write_ts")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let live = st.get("live").and_then(Value::as_u64).unwrap_or(0);
+    let tomb = st.get("tombstone").and_then(Value::as_u64).unwrap_or(0);
+    Some((ts.to_string(), format!("{ts}:{live}:{tomb}")))
+}
+
+fn note_status_stamp(base: &str, st: &Value) {
+    let entry = CachedStatusStamp {
+        generation: STATUS_STAMP_GEN.load(std::sync::atomic::Ordering::SeqCst),
+        base: base.trim_end_matches('/').to_string(),
+        at: std::time::Instant::now(),
+        stamp: status_stamp_from_value(st),
+    };
+    LAST_STATUS_STAMP.with(|cell| *cell.borrow_mut() = Some(entry));
+}
+
+fn cached_status_stamp(base: &str) -> Option<Option<(String, String)>> {
+    let current_gen = STATUS_STAMP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    let key = base.trim_end_matches('/');
+    LAST_STATUS_STAMP.with(|cell| {
+        let borrow = cell.borrow();
+        let entry = borrow.as_ref()?;
+        if entry.generation == current_gen
+            && entry.base == key
+            && entry.at.elapsed() < STATUS_STAMP_TTL
+        {
+            Some(entry.stamp.clone())
+        } else {
+            None
+        }
+    })
+}
+
 /// Status stamp `(raw_last_write_ts, "{ts}:{live}:{tomb}")` for on-disk pack
 /// caches, or `None` when the listener omits `last_write_ts`.
 fn pack_cache_stamp(client: &PacksetClient) -> Option<(String, String)> {
-    client.status(None).ok().and_then(|st| {
-        let ts = st
-            .get("last_write_ts")?
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let live = st.get("live").and_then(Value::as_u64).unwrap_or(0);
-        let tomb = st.get("tombstone").and_then(Value::as_u64).unwrap_or(0);
-        Some((ts.to_string(), format!("{ts}:{live}:{tomb}")))
-    })
+    if let Some(cached) = cached_status_stamp(client.base()) {
+        return cached;
+    }
+    let st = client.status(None).ok()?;
+    note_status_stamp(client.base(), &st);
+    status_stamp_from_value(&st)
 }
 
 /// Stable short cache key scoping an on-disk pack cache to one listener URL,
